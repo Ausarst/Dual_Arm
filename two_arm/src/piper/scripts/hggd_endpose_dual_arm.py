@@ -26,6 +26,11 @@
 
     执行流: 纯数值位姿组合(执行不依赖TF往返),
             每个动作执行前需键盘确认 (input_signal)。
+
+    执行模式参数:
+        ~approach_move_mode  0=MOVE P(原行为,曲线) / 2=MOVE L(直线,推荐)
+                             只作用于 upper->grip 与 grip->upper 两段;
+                             relay->upper 仍用 MOVE P; MOVE L只发一次(不重发)
 """
 
 import rospy
@@ -37,7 +42,9 @@ from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import String
 from tf import transformations
 import json
-from sensor_msgs.msg import JointState
+import os
+import sys
+from sensor_msgs.msg import CameraInfo, JointState
 
 from typing import Union
 import numpy as np
@@ -90,11 +97,20 @@ class HGGDCallback:
         self.cam_frame = rospy.get_param("~cam_frame", "%s_color_optical_frame" % self.cam_ns)
         self.arm_base_frame = "%s/arm_base" % self.arm_ns
 
+        # 相机内参缓存（必须在 camera_info 订阅前初始化，避免回调早到）
+        self.cam_K = None
+        self.cam_width = 0
+        self.cam_height = 0
+        self._cam_info_logged = False
+
         # 订阅
         # HGGD期望抓取位姿回调
         rospy.Subscriber("/%s/hggd_pose_raw" % self.cam_ns, String, self.grasp_pose_cb, queue_size=10)
         # 订阅piper机械臂实时关节角，并添加虚拟关节visual_joint用于可视化
         rospy.Subscriber("/%s/joint_states_single" % self.arm_ns, JointState, self.visual_grasp_pub)
+        # 彩色相机内参：HGGD 的 translation 是相机光学系 3D 点，用它投影到图像做 ROI 预筛
+        rospy.Subscriber("/%s/color/camera_info" % self.cam_ns, CameraInfo,
+                         self.camera_info_cb, queue_size=1)
 
         # 发布
         # 融合机械臂回调和HGGD夹爪开合度进行发布，用于rviz可视化
@@ -118,13 +134,62 @@ class HGGDCallback:
         self.pose_ready = False   # 由 HGGD 回调置位, 主循环 pipeline 消费
 
         # 沿接近轴的中继后退距离
-        self.relay_backdist = rospy.get_param("~relay_backdist", 0.1)
+        self.relay_backdist = rospy.get_param("~relay_backdist", 0.15)
+
+        # 接近/后退两段的固件MOVE模式: 0=MOVE P(原行为,曲线), 2=MOVE L(直线,推荐)
+        # 只影响 upper->grip 与 grip->upper; 当前位姿->upper 仍用MOVE P
+        self.approach_move_mode = int(rospy.get_param("~approach_move_mode", 0))
+        if self.approach_move_mode not in (0, 2):
+            rospy.logwarn("~approach_move_mode 只能是0(MOVE P)/2(MOVE L), 收到%d, 按0处理",
+                          self.approach_move_mode)
+            self.approach_move_mode = 0
+        rospy.loginfo("approach_move_mode=%d (%s); relay->upper 仍用MOVE P",
+                      self.approach_move_mode,
+                      "MOVE L直线" if self.approach_move_mode == 2 else "MOVE P曲线")
 
         # 工作空间粗检界限(臂基系, 米), 保守默认值, 按piper规格调整
         self.ws_r_min = rospy.get_param("~ws_r_min", 0.10)
         self.ws_r_max = rospy.get_param("~ws_r_max", 0.60)
         self.ws_z_min = rospy.get_param("~ws_z_min", 0.00)
         self.ws_z_max = rospy.get_param("~ws_z_max", 0.50)
+
+        # ================= 抓取候选筛选参数 =================
+        # 只筛选不执行：默认 True，先看日志/rviz 选中结果，确认后再 _filter_only:=false
+        self.filter_only = bool(rospy.get_param("~filter_only", True))
+        # 是否做 IKCheck；ik_check 依赖 casadi/pinocchio，失败时会拒绝运动
+        self.use_ik = bool(rospy.get_param("~use_ik", True))
+        # 最多对几个候选做 IK（IKCheck 内部 8 初值，比较慢）
+        self.ik_max_candidates = int(rospy.get_param("~ik_max_candidates", 3))
+
+        # 相机 ROI：左右各去 25%，上下只去贴边 2%
+        self.roi_left = float(rospy.get_param("~roi_left", 0.25))
+        self.roi_right = float(rospy.get_param("~roi_right", 0.25))
+        self.roi_top = float(rospy.get_param("~roi_top", 0.02))
+        self.roi_bottom = float(rospy.get_param("~roi_bottom", 0.02))
+        self.width_max = float(rospy.get_param("~width_max", 0.07))
+        self.z_min = float(rospy.get_param("~z_min", 0.05))
+
+        # 桌面/朝向筛选
+        # a2<0（自上而下）不查 body；a2>=0 用 10cm（7cm 夹爪宽 + 3cm 冗余）
+        self.body_clearance = float(rospy.get_param("~body_clearance", 0.10))
+        # IK 解出 q 后，用 link5 实际 FK z 复核；3cm 是实际点，不是夹爪宽度
+        self.link5_clearance = float(rospy.get_param("~link5_clearance", 0.03))
+        self.table_z = float(rospy.get_param("~table_z", 0.0))
+        # link5 -> link7/8 距离（URDF 零位约 0.2268m）；沿工具 z 的保守 body 长度
+        self.L_body = float(rospy.get_param("~L_body", 0.2268))
+        # 接近轴左右：tool z 的 x 分量；yaw 由 atan2(a1,a0) 给出
+        self.yaw_max_deg = float(rospy.get_param("~yaw_max_deg", 80.0))
+        # 接近轴接近竖直时（h=sqrt(a0^2+a1^2) 很小），左右方向没有意义；
+        # 例如标准自上而下 a=[0,0,-1]，a0==0，不能因为 a0<=0 把正常顶抓丢掉。
+        self.horizontal_min = float(rospy.get_param("~horizontal_min", 0.20))
+
+        self._ik_checker = None
+        self.grasp_score = 0.0
+        self.selected_index = -1
+        rospy.loginfo("筛选参数: filter_only=%s use_ik=%s body_clearance=%.3f "
+                      "link5_clearance=%.3f L_body=%.4f yaw_max=%.1f",
+                      self.filter_only, self.use_ik, self.body_clearance,
+                      self.link5_clearance, self.L_body, self.yaw_max_deg)
 
         # 10Hz 重发抓取帧与中继帧: 保持 TF 缓存新鲜(rviz不丢失),
         # 新的 HGGD 位姿在下一拍自动生效(切换目标免管理)
@@ -148,15 +213,212 @@ class HGGDCallback:
         merged.effort = msg.effort + (0.0, 0.0)
         self.joint_pub.publish(merged)
 
+    def camera_info_cb(self, msg: CameraInfo):
+        """彩色相机内参回调：用于把 HGGD 的相机系 translation 投影到图像做 ROI 预筛。"""
+        try:
+            self.cam_K = np.array(msg.K, dtype=float).reshape(3, 3)
+            self.cam_width = int(msg.width)
+            self.cam_height = int(msg.height)
+            if not getattr(self, "_cam_info_logged", False):
+                rospy.loginfo("camera_info: %dx%d fx=%.1f fy=%.1f cx=%.1f cy=%.1f",
+                              self.cam_width, self.cam_height,
+                              self.cam_K[0, 0], self.cam_K[1, 1],
+                              self.cam_K[0, 2], self.cam_K[1, 2])
+                self._cam_info_logged = True
+        except Exception as e:
+            rospy.logwarn("camera_info parse failed: %s", e)
+
+    def get_ik_checker(self):
+        """惰性初始化 IKCheck（casadi/pinocchio 较重，不要每个候选重建）。"""
+        if self._ik_checker is None:
+            try:
+                from ik_check import IKCheck
+                self._ik_checker = IKCheck()
+                rospy.loginfo("IKCheck 初始化完成")
+            except Exception as e:
+                rospy.logerr("IKCheck 初始化失败，拒绝自动运动: %s", e)
+                self._ik_checker = False
+        return self._ik_checker if self._ik_checker is not False else None
+
+    def select_grasp(self, grasps):
+        """按 score 从高到低筛选候选，返回 (PoseStamped, width, score, index) 或 None。
+
+        筛选顺序（便宜的先做，ROI 在 TF 之前）：
+          1. 相机侧预筛：z、width、u/v ROI（不查 TF、不做 IK）
+          2. 排序后的存活候选只查一次 T_base_cam
+          3. a2<0 直接保留；a2==0 查 p_z>=10cm；a2>0 查 body_z>=10cm
+          4. 接近轴有水平分量时：a0>0 且 |atan2(a1,a0)|<=yaw_max；近竖直顶抓跳过左右
+          5. grip/upper workspace
+          6. grip/upper IKCheck；a2>=0 再用 link5 实际 FK z 复核 3cm
+          7. 第一个通过者返回；全失败返回 None
+        """
+        # ---------- 1. 相机侧预筛（在 TF 之前） ----------
+        candidates = sorted(grasps, key=lambda g: float(g.get("score", 0.0)),
+                            reverse=True)
+        pre = []
+        for idx, g in enumerate(candidates):
+            score = float(g.get("score", 0.0))
+            width = float(g.get("width", 0.0))
+            p_cam = np.array(g.get("translation", [0, 0, 0]), dtype=float)
+            try:
+                R_cam = np.array(g.get("rotation", np.eye(3)), dtype=float)
+                if R_cam.shape != (3, 3):
+                    raise ValueError("rotation shape %s" % (R_cam.shape,))
+            except Exception as e:
+                rospy.logwarn("[%02d score=%.3f] rotation invalid: %s", idx, score, e)
+                continue
+            z = p_cam[2]
+            tag = "[%02d score=%.3f width=%.4f z=%.3f]" % (idx, score, width, z)
+            if z <= self.z_min:
+                rospy.loginfo("%s reject: z<=%.3f", tag, self.z_min)
+                continue
+            if width > self.width_max:
+                rospy.loginfo("%s reject: width>%.3f", tag, self.width_max)
+                continue
+            if self.cam_K is not None and self.cam_width > 0 and self.cam_height > 0:
+                fx, fy = self.cam_K[0, 0], self.cam_K[1, 1]
+                cx, cy = self.cam_K[0, 2], self.cam_K[1, 2]
+                u = fx * p_cam[0] / z + cx
+                v = fy * p_cam[1] / z + cy
+                u_min = self.roi_left * self.cam_width
+                u_max = (1.0 - self.roi_right) * self.cam_width
+                v_min = self.roi_top * self.cam_height
+                v_max = (1.0 - self.roi_bottom) * self.cam_height
+                if not (u_min < u < u_max and v_min < v < v_max):
+                    rospy.loginfo("%s reject: ROI u=%.1f v=%.1f (u[%.0f,%.0f] v[%.0f,%.0f])",
+                                  tag, u, v, u_min, u_max, v_min, v_max)
+                    continue
+            elif not self._cam_info_logged:
+                rospy.logwarn("没有 camera_info，ROI 预筛暂时跳过（z/width 仍生效）")
+            pre.append((idx, score, width, p_cam, R_cam, tag))
+
+        if not pre:
+            rospy.logwarn("相机侧预筛后没有候选")
+            return None
+
+        # ---------- 2. 只查一次 TF ----------
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                self.arm_base_frame, self.cam_frame, rospy.Time(0),
+                rospy.Duration(1.0))
+        except Exception as e:
+            rospy.logerr("TF %s -> %s failed: %s", self.cam_frame, self.arm_base_frame, e)
+            return None
+
+        q_tf = tf.transform.rotation
+        R_bc = SR.from_quat([q_tf.x, q_tf.y, q_tf.z, q_tf.w]).as_matrix()
+        t_bc = np.array([tf.transform.translation.x,
+                         tf.transform.translation.y,
+                         tf.transform.translation.z], dtype=float)
+
+        ik_tried = 0
+        for idx, score, width, p_cam, R_cam, tag in pre:
+            # ---------- 3. 变换到 base，保留旋转矩阵 ----------
+            R_tool = R_bc @ R_cam @ TOOL_FIXUP.as_matrix()
+            p = R_bc @ p_cam + t_bc
+            a = R_tool[:, 2]          # 工具接近轴
+            a0, a1, a2 = float(a[0]), float(a[1]), float(a[2])
+
+            # 3.1 朝向/桌面
+            # a2<0 自上而下，link5 在抓取点上方，不查 body
+            # a2==0 水平：夹爪 7cm 宽 + 3cm = 10cm
+            # a2>0 朝上：body_z = p_z - L_body*a2，最小 10cm
+            if a2 < 0.0:
+                body_z = None
+                body_ok = True
+            elif abs(a2) < 1e-9:
+                body_z = float(p[2])
+                body_ok = body_z >= self.body_clearance
+            else:
+                body_z = float(p[2] - self.L_body * a2)
+                body_ok = body_z >= self.body_clearance
+            if not body_ok:
+                rospy.loginfo("%s reject: a2=%.3f body_z=%.3f < %.3f",
+                              tag, a2, body_z, self.body_clearance)
+                continue
+
+            # 3.2 接近轴左右
+            # 注意：竖直顶抓 a=[0,0,-1] 的 a0=0，左右方向无意义；
+            # 只有接近轴有明显水平分量时才检查 a0/yaw。
+            h = float(np.hypot(a0, a1))
+            if h >= self.horizontal_min:
+                if a0 <= 0.0:
+                    rospy.loginfo("%s reject: a0=%.3f <=0（接近轴指向 base）", tag, a0)
+                    continue
+                yaw_deg = float(np.degrees(np.arctan2(a1, a0)))
+                if abs(yaw_deg) > self.yaw_max_deg:
+                    rospy.loginfo("%s reject: yaw=%.1f > %.1f", tag, yaw_deg, self.yaw_max_deg)
+                    continue
+            else:
+                yaw_deg = 0.0  # 近竖直顶抓，左右无意义
+
+            # ---------- 4. workspace ----------
+            rpy = SR.from_matrix(R_tool).as_euler('xyz')
+            grip_cmd = list(p) + list(rpy)
+            upper_p = p - self.relay_backdist * a
+            upper_cmd = list(upper_p) + list(rpy)
+            if not self.check_workspace("grip", grip_cmd):
+                continue
+            if not self.check_workspace("upper", upper_cmd):
+                continue
+
+            # ---------- 5. IKCheck ----------
+            if self.use_ik:
+                if ik_tried >= self.ik_max_candidates:
+                    rospy.logwarn("已达到 ik_max_candidates=%d，后续候选不再做 IK",
+                                  self.ik_max_candidates)
+                    break
+                checker = self.get_ik_checker()
+                if checker is None:
+                    rospy.logerr("IKCheck 不可用，拒绝继续选择候选")
+                    return None
+                ik_tried += 1
+                ok_g, q_g, pe_g, oe_g, col_g = checker.check(*grip_cmd)
+                ok_u, q_u, pe_u, oe_u, col_u = checker.check(*upper_cmd)
+                if not (ok_g and ok_u):
+                    rospy.loginfo("%s reject: IK grip=%s upper=%s "
+                                  "grip_err=(%.4f,%.4f) upper_err=(%.4f,%.4f)",
+                                  tag, ok_g, ok_u, pe_g or -1, oe_g or -1,
+                                  pe_u or -1, oe_u or -1)
+                    continue
+                # a2>=0 才用 link5 实际 FK z 复核；a2<0 自上而下不查
+                if a2 >= 0.0:
+                    l5_g = checker.link5_z(q_g)
+                    l5_u = checker.link5_z(q_u)
+                    if min(l5_g, l5_u) < self.table_z + self.link5_clearance:
+                        rospy.loginfo("%s reject: link5_z grip=%.3f upper=%.3f < %.3f",
+                                      tag, l5_g, l5_u,
+                                      self.table_z + self.link5_clearance)
+                        continue
+
+            # ---------- 6. 选中 ----------
+            pose = PoseStamped()
+            pose.header.stamp = rospy.Time.now()
+            pose.header.frame_id = self.arm_base_frame
+            pose.pose.position.x = float(p[0])
+            pose.pose.position.y = float(p[1])
+            pose.pose.position.z = float(p[2])
+            quat = SR.from_matrix(R_tool).as_quat()
+            pose.pose.orientation.x = float(quat[0])
+            pose.pose.orientation.y = float(quat[1])
+            pose.pose.orientation.z = float(quat[2])
+            pose.pose.orientation.w = float(quat[3])
+            rospy.loginfo("%s SELECT: p=[%.4f,%.4f,%.4f] a=[%.3f,%.3f,%.3f] "
+                          "body_z=%s yaw=%.1f ik_tried=%d",
+                          tag, p[0], p[1], p[2], a0, a1, a2,
+                          "None" if body_z is None else "%.3f" % body_z,
+                          yaw_deg, ik_tried)
+            return pose, width, score, idx
+
+        rospy.logwarn("没有候选通过筛选，保持不动")
+        return None
+
     def grasp_pose_cb(self, msg: String):
         """
         描述:
-            订阅 HGGD 期望抓取位姿, 取置信度最高者，从相机光学系变换到臂基系后存起来供 pipeline 使用。
-            门控: 仅处理 json 内 camera 命名空间 cam_of_msg 与本实例参数 ~cam_ns self.cam_ns 一致的位姿,
-            不一致(接线错误/非当前臂相机)则忽略 -> 无目标不运动。
-
-        参数:
-            msg: /{cam_ns}/hggd_pose_raw, json {"camera": cam_ns, "grasps": [...]}
+            订阅 HGGD 抓取位姿，按 score 从高到低筛选，选出第一个通过
+            ROI/朝向/桌面/workspace/IK/link5 检查的候选。
+            filter_only=True 时只更新选中姿态和日志，不触发 pipeline。
         """
         data = json.loads(msg.data)
         cam_of_msg = data.get("camera") if isinstance(data, dict) else None
@@ -169,35 +431,27 @@ class HGGDCallback:
             rospy.logwarn("HGGD returned empty grasp list, skip")
             return
 
-        best_grasp = max(grasps, key=lambda g: g["score"])
-
-        tx, ty, tz = best_grasp["translation"]
-        r = best_grasp["rotation"]
-        # 相机光学系(REP-103): x右 y下, z=相机朝向轴; HGGD接近轴锚定在z上(见文件头FIXUP说明)。
-        # FIXUP在数据入口(相机系)处应用: 之后 pose_armbase 的语义统一为"工具(link6)位姿",
-        # 下游(命令/显示/决策层/MoveIt)直接使用, 不再各自补变换。
-        quat = (SR.from_matrix(np.array(r)) * TOOL_FIXUP).as_quat()
-        self.width = best_grasp["width"]
-        rospy.loginfo("grasp score: %.3f width: %.4f", best_grasp["score"], self.width)
-
-        pose = PoseStamped()
-        pose.header.stamp = rospy.Time.now()
-        pose.header.frame_id = self.cam_frame
-        pose.pose.position.x = tx
-        pose.pose.position.y = ty +0.05
-        pose.pose.position.z = tz
-        pose.pose.orientation.x = quat[0]
-        pose.pose.orientation.y = quat[1]
-        pose.pose.orientation.z = quat[2]
-        pose.pose.orientation.w = quat[3]
-
-        try:
-            self.pose_armbase = self.tf_buffer.transform(
-                pose, self.arm_base_frame, rospy.Duration(1.0))
-        except tf2_ros.TransformException as e:
-            rospy.logerr("transform %s -> %s failed: %s", self.cam_frame, self.arm_base_frame, e)
+        selected = self.select_grasp(grasps)
+        if selected is None:
+            self.pose_ready = False
             return
+        pose, width, score, idx = selected
+        self.pose_armbase = pose
+        self.width = width
+        self.grasp_score = score
+        self.selected_index = idx
+
+        if self.filter_only:
+            rospy.loginfo("filter_only=True: 选中 #%d score=%.3f width=%.4f，"
+                          "只更新 rviz/日志，不执行；确认后加 _filter_only:=false",
+                          idx, score, width)
+            self.pose_ready = False
+            return
+
+        rospy.loginfo("grasp selected #%d score=%.3f width=%.4f，进入 pipeline",
+                      idx, score, width)
         self.pose_ready = True
+###
 ###
 
 ### TF 广播 (Timer 驱动, 仅供 rviz 可视化, 执行不依赖它)
@@ -382,13 +636,15 @@ class HGGDCallback:
 ###
 
 ### 执行 位姿/夹爪
-    def arm_servo_pose(self, act_pose: list, repeat=False):
+    def arm_servo_pose(self, act_pose: list, repeat=False, move_mode=0):
         """
         描述:
             发布机械臂绝对末端位姿, x/y/z 单位米, roll/pitch/yaw 单位弧度
 
         参数:
             act_pose: [x, y, z, roll, pitch, yaw]
+            repeat: 是否0.1s后重发(仅MOVE P沿用; MOVE L重发可能重启轨迹)
+            move_mode: 本条pos_cmd的MOVE模式, 0=MOVE P, 2=MOVE L
         """
         pos_data = PosCmd()
         pos_data.x = act_pose[0]
@@ -399,7 +655,7 @@ class HGGDCallback:
         pos_data.yaw = act_pose[5]
         pos_data.gripper = -1 # no use
         pos_data.mode1 = 1  # 位置模式
-        pos_data.mode2 = 0  # 速度模式
+        pos_data.mode2 = int(move_mode)  # 0=MOVE P, 2=MOVE L; 节点按它覆盖本条命令
         self.arm_pose_pub.publish(pos_data)
         if repeat:
             rospy.sleep(0.1)
@@ -439,8 +695,11 @@ class HGGDCallback:
             return
 
         d = self.relay_backdist
+        # upper 必须沿工具接近轴后退 relay_backdist；写成 0 会和 grip 完全同一点，
+        # 第一步就扎到物体/桌面上，固件 MOVE P 可能不动，下一步 MOVE L 再被拽到怪姿态。
         pose_endposupper = self.grasp_poscmd(backdist=d)
-        pose_objgrip = self.grasp_poscmd(backdist=0)
+        # 由于手眼标定z接近轴有2cm的误差，实机抓取需要略微退行
+        pose_objgrip = self.grasp_poscmd(backdist=0.07)
 
         # 触碰真实机械臂前先做工作空间检查
         if not (self.check_workspace("upper", pose_endposupper)
@@ -448,20 +707,28 @@ class HGGDCallback:
             return
 
         # 夹爪开度
+        # HGGD 的 Grasp.width 是两指之间的全开度（grasp.py 中左右指在 ±width/2），
+        # 不是半开度；gripper_srv 的 gripper_angle 也是全开度。这里不能除以 2。
+        # init 要在物体宽度上再留 2cm 余量，close 收到物体宽度。
         grasp_open = 0.07
-        grasp_close = min(self.width, grasp_open)
+        grasp_close = min(self.width - 0.02, grasp_open)
         grasp_ready = min(self.width + 0.02, grasp_open)
 
+        m = self.approach_move_mode
         action_flow = [
-            {"name": "UR_TO_obj_upper", "type": "APOSE", "value": pose_endposupper},
+            {"name": "UR_TO_obj_upper", "type": "APOSE", "value": pose_endposupper,
+             "move_mode": 0},
             {"name": "GRIPPER_INIT", "type": "GRASP", "value": grasp_ready},
-            {"name": "UR_TO_pose_grip", "type": "APOSE", "value": pose_objgrip},
+            {"name": "UR_TO_pose_grip", "type": "APOSE", "value": pose_objgrip,
+             "move_mode": m},
             {"name": "GRIPPER_CLOSE", "type": "GRASP", "value": grasp_close},
-            {"name": "UR_RE_pose_upper", "type": "APOSE", "value": pose_endposupper},
+            {"name": "UR_RE_pose_upper", "type": "APOSE", "value": pose_endposupper,
+             "move_mode": m},
         ]
         rospy.loginfo("Excute action list:")
         for action in action_flow:
-            rospy.loginfo("  %s %s: %s", action["type"], action["name"], action["value"])
+            rospy.loginfo("  %s %s (mode2=%d): %s", action["type"], action["name"],
+                          int(action.get("move_mode", 0)), action["value"])
 
         self.excute_graspactions(action_flow)
 
@@ -478,7 +745,7 @@ class HGGDCallback:
             执行状态
         """
         for action in action_flow:
-            if not input_signal(
+            if not safe_input_signal(
                 "[{}]: ".format(action_prefix)
                 + "\n"
                 + action["type"]
@@ -488,10 +755,13 @@ class HGGDCallback:
             ):
                 return False
             if action["type"] == "GRASP":
-                action["value"] = self.width # 虚拟夹爪预览跟随执行流开合
+                # action["value"] = self.width # 虚拟夹爪预览跟随执行流开合
                 self.call_gripper_service(action["value"])
             if action["type"] in ["APOSE", "AJOINT"]:
-                self.arm_servo_pose(action["value"], repeat=True)
+                mode = int(action.get("move_mode", 0))
+                # MOVE P沿用原来的双发; MOVE L只发一次, 避免0.1s后重发导致轨迹重启
+                self.arm_servo_pose(action["value"], repeat=(mode == 0),
+                                    move_mode=mode)
         return True
 
 ### 用户交互
@@ -513,8 +783,51 @@ def input_signal(reminder: str = "Enter to contine", supple_txt: str = "[0:End, 
     return a != "9"
 
 
+def safe_input_signal(reminder: str = "Enter to contine",
+                      supple_txt: str = "[0:End, 9:Retn] "):
+    """带终端安全检查的单步确认。
+
+    为什么需要它：
+      input_signal 只判断“输入是不是 9”，空字符串（直接回车）也算继续。
+      如果 stdin 不是交互 TTY、被管道/后台重定向、终端处于 raw 模式，或者
+      缓冲区里残留了空行，input() 会立即返回空串，于是每个动作都被当成
+      “回车确认”自动执行——表现就是没按 Enter 机械臂自己动。
+
+    这里在真正 input 前做三道检查：
+      1. stdin 必须是 TTY；
+      2. 终端必须处于规范模式（ICANON），raw 模式下 input 可能不阻塞；
+      3. 用 tcflush 清掉历史残留输入，避免上一次的空行被当成本次确认。
+    EOF 也按“中止剩余动作”处理，而不是让节点崩掉。
+    """
+    if not sys.stdin.isatty():
+        rospy.logerr("stdin 不是交互 TTY，拒绝自动执行抓取动作；"
+                     "请用真实终端 rosrun，勿用 nohup/管道/后台重定向")
+        return False
+
+    try:
+        import termios
+        attrs = termios.tcgetattr(sys.stdin)
+        if not (attrs[3] & termios.ICANON):
+            rospy.logerr("终端处于 raw 模式，input 可能立即返回；"
+                         "请先执行 stty sane 再重启节点")
+            return False
+        # 清掉之前残留的空行/按键，确保本次必须重新按 Enter
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception as e:
+        rospy.logwarn("终端属性检查失败（%s），按非交互处理，拒绝自动执行", e)
+        return False
+
+    try:
+        return input_signal(reminder, supple_txt)
+    except EOFError:
+        rospy.logwarn("stdin 已关闭（EOF），中止剩余动作，节点继续运行")
+        return False
+
+
 if __name__ == '__main__':
     hggd = HGGDCallback()
+    rospy.loginfo("[hggd_endpose_dual_arm] node=%s pid=%d stdin_isatty=%s",
+                  rospy.get_name(), os.getpid(), sys.stdin.isatty())
     rospy.loginfo("[hggd_endpose_dual_arm] controlling arm: %s, camera frame: %s", hggd.arm_ns, hggd.cam_frame)
     # 主线程逐个消费抓取位姿, 各回调运行在自己的线程里
     rate = rospy.Rate(20)

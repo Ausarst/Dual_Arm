@@ -7,7 +7,7 @@ from typing import (
 import rospy
 import rosnode
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Int32
 from std_srvs.srv import SetBool, SetBoolResponse
 import time
 import threading
@@ -84,6 +84,15 @@ class C_PiperRosNode():
             rospy.logwarn("No gripper_val_mutiple param. Using default value of 1.")
             self.gripper_val_mutiple = 1  # 设置为默认值
         rospy.loginfo("%s is %s", rospy.resolve_name('~gripper_val_mutiple'), self.gripper_val_mutiple)
+        # pos_cmd(EndPoseCtrl)使用的MOVE模式: 0x00=MOVE P(固件规划,走曲线,原行为),
+        # 0x02=MOVE L(固件直线). 运行时可由 /{arm_ns}/move_mode (std_msgs/Int32) 切换,
+        # 仅影响之后的pos_cmd; 默认0保持旧行为不变.
+        self.move_mode = 0x00
+        if rospy.has_param('~move_mode'):
+            self.move_mode = int(rospy.get_param('~move_mode'))
+        rospy.loginfo("%s is 0x%02X (0=MOVE P, 2=MOVE L)",
+                      rospy.resolve_name('~move_mode'), self.move_mode)
+        self._last_vel_log = None
         # publish
         self.joint_pub = rospy.Publisher('joint_states_single', JointState, queue_size=1)
         self.arm_status_pub = rospy.Publisher('arm_status', PiperStatusMsg, queue_size=1)
@@ -98,6 +107,9 @@ class C_PiperRosNode():
         self.reset_service = rospy.Service('reset_srv', Trigger, self.handle_reset_service)  # 创建reset服务
         self.go_zero_service = rospy.Service('go_zero_srv', GoZero, self.handle_go_zero_service)  # 创建reset服务
         self.block_arm_service = rospy.Service('block_arm', SetBool, self.handle_block_arm_service)
+        # pos_cmd运动模式运行时切换: rostopic pub -1 /{arm_ns}/move_mode std_msgs/Int32 "data: 2"
+        rospy.Subscriber('move_mode', Int32, self.move_mode_callback,
+                         queue_size=1, tcp_nodelay=True)
         # joint
         self.joint_states = JointState()
         # self.joint_states.name = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6', 'gripper'] # new code : replace 'gripper' to 'joint7' for publish TF
@@ -129,6 +141,41 @@ class C_PiperRosNode():
 
     def GetEnableFlag(self):
         return self.__enable_flag
+
+    def move_mode_callback(self, msg):
+        """切换pos_cmd的MOVE模式(0=MOVE P, 2=MOVE L), 只影响下一条pos_cmd
+
+        用于真机直线基线对比: 静止时切到2, 再发pos_cmd, 固件按MOVE L走直线;
+        切回0恢复原曲线行为. 其它模式(1=MOVE J/3=MOVE C)与EndPoseCtrl不匹配, 拒绝.
+        """
+        mode = int(msg.data)
+        if mode not in (0x00, 0x02):
+            rospy.logwarn("move_mode %d 不支持(仅0=MOVE P, 2=MOVE L), 保持0x%02X",
+                          mode, self.move_mode)
+            return
+        if mode == self.move_mode:
+            return
+        desc = "MOVE L直线" if mode == 0x02 else "MOVE P曲线"
+        # 关键: 只在"已使能且静止"时接受切换并立即下发.
+        # 不再“先缓存、等下次pos_cmd再带出去”, 否则运动中发的 data:2 会悄悄留在
+        # self.move_mode 里, 之后一条普通pos_cmd突然按MOVE L执行(固件不支持时表现为无响应).
+        try:
+            st = self.piper.GetArmStatus().arm_status
+            stationary = int(st.motion_status) == 0
+        except Exception:
+            stationary = False
+        if not self.GetEnableFlag():
+            rospy.logwarn("move_mode %d 未生效: 机械臂未使能; 保持 0x%02X",
+                          mode, self.move_mode)
+            return
+        if not stationary:
+            rospy.logwarn("move_mode %d 未生效: 机械臂运动中; 保持 0x%02X, 请静止后重发",
+                          mode, self.move_mode)
+            return
+        self.move_mode = mode
+        self.piper.MotionCtrl_2(0x01, mode, 50)
+        rospy.logwarn("pos_cmd move_mode -> 0x%02X (%s), 已下发; 用 arm_status.mode_feedback 确认",
+                      mode, desc)
 
     def Pubilsh(self):
         """机械臂消息发布
@@ -180,7 +227,10 @@ class C_PiperRosNode():
         arm_status = PiperStatusMsg()
         arm_status.ctrl_mode = self.piper.GetArmStatus().arm_status.ctrl_mode
         arm_status.arm_status = self.piper.GetArmStatus().arm_status.arm_status
-        arm_status.mode_feedback = self.piper.GetArmStatus().arm_status.mode_feed
+        _st = self.piper.GetArmStatus().arm_status
+        # SDK 0.6.x 字段名是 mode_feed, 旧版是 mode_feedarm_status; 两者都兼容
+        arm_status.mode_feedback = getattr(_st, 'mode_feed',
+                                           getattr(_st, 'mode_feedarm_status', 0))
         arm_status.teach_status = self.piper.GetArmStatus().arm_status.teach_status
         arm_status.motion_status = self.piper.GetArmStatus().arm_status.motion_status
         arm_status.trajectory_num = self.piper.GetArmStatus().arm_status.trajectory_num
@@ -324,8 +374,14 @@ class C_PiperRosNode():
             rospy.loginfo("mode1: %d", pos_data.mode1)
             rospy.loginfo("mode2: %d", pos_data.mode2)
             if(self.GetEnableFlag()):
+                # 单条pos_cmd可用 mode2 显式覆盖MOVE模式: 0=MOVE P, 2=MOVE L;
+                # 其它值(如-1)才用 move_mode 话题/参数的默认值。
+                # 这样 publisher 写 mode2:0 时绝不会被之前缓存的 MOVE L 影响。
+                mode = self.move_mode
+                if pos_data.mode2 in (0x00, 0x02):
+                    mode = int(pos_data.mode2)
                 self.piper.MotionCtrl_1(0x00, 0x00, 0x00)
-                self.piper.MotionCtrl_2(0x01, 0x00, 50)
+                self.piper.MotionCtrl_2(0x01, mode, 50)
                 self.piper.EndPoseCtrl(x, y, z, 
                                         rx, ry, rz)
                 gripper = round(pos_data.gripper*1000*1000)
@@ -334,7 +390,12 @@ class C_PiperRosNode():
                 if self.gripper_exist and pos_data.gripper != -1:
                     # self.piper.GripperCtrl(abs(gripper), 1000, 0x01, 0) # MDF
                     self.piper.GripperCtrl(abs(gripper), 3000, 0x01, 0)
-                self.piper.MotionCtrl_2(0x01, 0x00, 50)
+                self.piper.MotionCtrl_2(0x01, mode, 50)
+            else:
+                rospy.logwarn_throttle(
+                    3.0, "pos_cmd received but arm not enabled; call %s "
+                         "(enable_request: true) or launch auto_enable:=true",
+                    rospy.resolve_name('enable_srv'))
     
     def joint_callback(self, joint_data):
         """机械臂关节角回调函数
@@ -377,7 +438,10 @@ class C_PiperRosNode():
                         vel_all = round(joint_data.velocity[6])
                         if (vel_all > 100): vel_all = 100
                         if (vel_all < 0): vel_all = 0
-                        rospy.loginfo("vel_all: %d", vel_all)
+                        # 20Hz逐点流式执行时每点都会进来, 只在变化时打日志, 否则刷屏
+                        if vel_all != self._last_vel_log:
+                            rospy.loginfo("vel_all: %d", vel_all)
+                            self._last_vel_log = vel_all
                         self.piper.MotionCtrl_2(0x01, 0x01, vel_all)
                     # elif(lens == 7):
                     #     # 遍历速度列表
@@ -404,6 +468,10 @@ class C_PiperRosNode():
                         self.piper.GripperCtrl(abs(joint_6), gripper_effort, 0x01, 0)
                     # 默认1N
                     else: self.piper.GripperCtrl(abs(joint_6), 1000, 0x01, 0)
+            else:
+                rospy.logwarn_throttle(
+                    3.0, "joint_ctrl_single received but arm not enabled; call %s",
+                    rospy.resolve_name('enable_srv'))
     
     def enable_callback(self, enable_flag:Bool):
         """机械臂使能回调函数

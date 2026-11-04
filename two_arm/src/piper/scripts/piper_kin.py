@@ -55,10 +55,16 @@ class PiperKin:
 
     # 正运动学，关节组q -> SE3末端位姿
     def fk(self, q) -> pin.SE3:
-        """末端(link6)位姿"""
+        """末端(link6)位姿
+
+        注意: 必须返回拷贝. data.oMf[ee_id] 是 pinocchio 复用的缓存, 后续任意一次
+        fk() 都会就地改写它; 若直接返回引用, 调用方保存的 T_start/T_ref 会悄悄变成
+        最新位姿(直线度/终点统计全失真)。
+        """
         pin.forwardKinematics(self.model, self.data, q)
         pin.updateFramePlacement(self.model, self.data, self.ee_id)
-        return self.data.oMf[self.ee_id]
+        M = self.data.oMf[self.ee_id]
+        return pin.SE3(M.rotation.copy(), M.translation.copy())
 
     # 雅阁比，当前关节组q的雅各比矩阵
     def jac_local(self, q) -> np.ndarray:

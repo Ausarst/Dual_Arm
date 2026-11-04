@@ -1,13 +1,13 @@
 <launch>
-  <!-- CAN port of each arm, must match can_activate.sh binding (usb address) -->
+  <!-- 每条臂的 CAN 口，必须与 can_activate.sh 的 USB 地址绑定一致 -->
   <arg name="arm1_can_port" default="can0"/>
   <arg name="arm2_can_port" default="can1"/>
   <arg name="arm1_auto_enable" default="false"/>
   <arg name="arm2_auto_enable" default="false"/>
 
-  <!-- Arm1 -->
+  <!-- 机械臂 1 -->
   <group ns="arm1">
-    <!-- Arm initial -->
+    <!-- 机械臂初始化 -->
     <include file="$(find piper)/launch/all_start_multiple_piper.launch">
       <arg name="can_port" value="$(arg arm1_can_port)"/>
       <arg name="auto_enable" value="$(arg arm1_auto_enable)"/>
@@ -15,11 +15,11 @@
       <arg name="girpper_exist" value="true"/>
     </include>
 
-    <!-- Load cam&arm urdf -->
+    <!-- 加载相机与机械臂 URDF，仅用于rviz可视化 -->
     <param name="robot_description"
         command="$(find xacro)/xacro $(find piper)/urdf/arm_with_camera.urdf.xacro" />
 
-    <!-- TF tree -->
+    <!-- TF 树 -->
     <node 
       name="robot_state_publisher" pkg="robot_state_publisher" type="robot_state_publisher" output="screen">
       <remap from="joint_states" to="joint_states_hggd"/>
@@ -29,7 +29,7 @@
 
   </group>
 
-  <!-- Arm2 -->
+  <!-- 机械臂 2 -->
   <group ns="arm2">
     <include file="$(find piper)/launch/all_start_multiple_piper.launch">
       <arg name="can_port" value="$(arg arm2_can_port)"/>
@@ -38,11 +38,11 @@
       <arg name="girpper_exist" value="true"/>
     </include>
 
-    <!-- Load cam&arm urdf -->
+    <!-- 加载相机与机械臂 URDF -->
     <param name="robot_description"
         command="$(find xacro)/xacro $(find piper)/urdf/arm_with_camera.urdf.xacro" />
 
-    <!-- TF tree -->
+    <!-- TF 树 -->
     <node 
       name="robot_state_publisher" pkg="robot_state_publisher" type="robot_state_publisher" output="screen">
       <remap from="joint_states" to="joint_states_hggd"/>
@@ -53,22 +53,60 @@
 
   </group>
 
-<!-- Be sure that since you remap the joint states in hggd_endpose.py, now you need both subscrib and publish two topics with prefix /arm1 & /arm2 -->
-<!-- Besides, for all script in name space, subscriber also add prefix, that means you need send two control pose to agile_armpose.py -->
+<!-- 手柄遥操作已独立：roslaunch piper rt_armpose.launch prefix:=arm1
+     （或 arm2；同一时间只起一个，两个 joy_node 会抢 /dev/input/js0）。
+     all_start_multiple_piper.launch 只启动机械臂节点。 -->
 
-  <!-- Camera mount bridges ONLY: connect {cam}_link (driver tree root) into the arm tree.
-       The optical edges {cam}_link -> {cam}_color_optical_frame are published by the REAL
-       driver with factory calibration, never republish them here (identity stand-ins exist
-       only in 2arm_dryrun.launch where no driver runs).
-       Driver launched separately: rs_camera_hggd.launch camera:=arm1_cam
-       (rs_camera_arm.launch is the self-contained alternative, it already includes this
-       bridge, so do not double-publish when using it). -->
+  <!-- 仅发布相机安装桥：把 {cam}_link（驱动树根）接到机械臂树。
+       光学边 {cam}_link -> {cam}_color_optical_frame 由真实驱动按出厂标定发布，
+       不要在这里重复发布（只有 2arm_dryrun.launch 无真实驱动时才用恒等占位）。
+       驱动单独启动：rs_camera_hggd.launch camera:=arm1_cam
+       （rs_camera_arm.launch 是自包含替代方案，已包含此桥，不要重复发布）。 -->
+  <!-- 2026-11-03 手眼有效安装外参（工作区均值；替代下方粗测）。
+       参与平均：
+         handeye_20261030_183733（17 组）
+         repeat_20261103_124030（18 组）
+         repeat_20261103_131648（18 组）
+       排除：
+         handeye_20261030_155845（远端/侧边；手眼 z=-0.017，物理上不合理）
+         repeat_20261103_122615（只做同 pose 重复性，没有手眼解）
+
+       x/y：三组 T_link6_cam_link 的算术平均：
+            x=-0.05049 m，y=0.015286 m
+       rot：三组 camera_link 旋转矩阵的测地平均：
+            rpy(roll,pitch,yaw)=[-8.924,-88.585,12.045] 度
+            quat(xyzw)=[0.017666,-0.698206,0.020844,0.715375]
+       z：0.060 m，沿用之前的粗测值。
+            不要使用自由手眼 z（0.080~0.093）：这里 z 是弱观测/不可观测方向。
+            固定 R/x/y 后做一维 z 扫描会跑到上界；手眼 z 比物理/标称
+            0.060~0.064 高约 15mm。
+
+       注意：static_transform_publisher 的参数顺序是
+             x y z yaw pitch roll frame child
+       所以这里旋转参数是 yaw=0.21023、pitch=-1.54610、roll=-0.15576 rad，
+       与上面的 rpy(roll,pitch,yaw) 表示同一个 R。
+
+       固定此安装后，各组板子散度约 24~26mm / 1.8~2.2 度
+       （x/y 约 4mm；z/机器人局部精度占主导）。这是工作区有效安装，
+       不是全局 3mm 标定。
+
+       坐标系说明：arm1_cam_link 是驱动里的 camera_link。
+       xacro 的 [-0.043,0,0.054] 是 link6->camera_bottom_screw_frame，不是这个 frame；
+       完整链还要加 bottom_screw->camera_link [0.0106,0.0175,0.0125]。
+  -->
+  <node pkg="tf2_ros" type="static_transform_publisher" name="arm1_link6_to_arm1_cam_link"
+        args="-0.05049 0.015286 0.06 0.21023 -1.54610 -0.15576 arm1/link6 arm1_cam_link" />
+  <node pkg="tf2_ros" type="static_transform_publisher" name="arm2_link6_to_arm2_cam_link"
+        args="-0.05049 0.015286 0.06 0.21023 -1.54610 -0.15576 arm2/link6 arm2_cam_link" />
+
+  <!-- 之前的粗测安装（仅保留作对照，不要使用）：
   <node pkg="tf2_ros" type="static_transform_publisher" name="arm1_link6_to_arm1_cam_link"
         args="-0.055 0 0.06 0 -1.5708 0 arm1/link6 arm1_cam_link" />
   <node pkg="tf2_ros" type="static_transform_publisher" name="arm2_link6_to_arm2_cam_link"
         args="-0.055 0 0.06 0 -1.5708 0 arm2/link6 arm2_cam_link" />
+  -->
 
-  <!-- World base frame -->
+  <!-- 世界基座坐标系 -->
   <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_arm1_base"
         args="0 0 0 0 0 0 world arm1/arm_base" />
   <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_arm2_base"
@@ -76,7 +114,7 @@
   <!-- <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_arm2_base"
         args="0 -0.4 0 0 0 1.5708 world arm2/arm_base" /> -->
 
-  <!-- RViz -->
+  <!-- RViz 可视化 -->
   <arg name="rviz_config" default="$(find piper_description)/rviz/arm_camera.rviz"/>
   <node name="rviz" pkg="rviz" type="rviz" args="-d $(arg rviz_config)" />
 </launch>

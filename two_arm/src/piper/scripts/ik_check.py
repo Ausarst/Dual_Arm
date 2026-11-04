@@ -162,6 +162,19 @@ class IKCheck:
                                      self.geom_model, self.geometry_data)
         return pin.computeCollisions(self.geom_model, self.geometry_data, False)
 
+    def link5_z(self, q):
+        """返回解 q 下 link5 原点的 base 系 z（米），用于桌面碰撞粗检。
+
+        为什么用 link5：这台六轴臂 joint5 与 joint6 轴向垂直，腕部弯曲主要靠
+        joint5；桌面较大时 link6 太短，实际先撞桌的是 link5。这里只做一次
+        forwardKinematics，成本很低，不重新做 IK。
+        """
+        pin.forwardKinematics(self.reduced_robot.model, self.reduced_robot.data,
+                              np.asarray(q, dtype=float))
+        pin.updateFramePlacements(self.reduced_robot.model, self.reduced_robot.data)
+        fid = self.reduced_robot.model.getFrameId("link5")
+        return float(self.reduced_robot.data.oMf[fid].translation[2])
+
     def check(self, x, y, z, roll, pitch, yaw):
         """IK for one target in the SDK cartesian frame.
         Multi-start against singular local minima (cold start from zeros often

@@ -13,8 +13,12 @@
     输出: 关节轨迹(时间戳对齐20Hz), 执行侧逐点发 /armX/joint_ctrl_single(关节模式,
           固件不再自由插值, 末端严格沿直线)
 
-    用法(tv环境, 与ik_check同):
-        python3 motion_a_line_qp.py 0.2506 0.05 0.237 0 1.4838 0    # 从零位形规划到该法兰目标
+    用法(系统python3, 与ik_check同):
+        python3 motion_a_line_qp.py 0.2506 0.05 0.237 0 1.4838 0
+            # 从零位形(q=0)规划到该法兰目标; 零位形常贴近奇异/工作空间边界,
+            # 这条直线可能跟踪丢失(会安全抛出), 建议用12参数指定真实起始关节:
+        python3 motion_a_line_qp.py 0 86.15 -35.09 0 -51.05 0  0.30 0 0.32 0 1.4838 0
+            # 前6个=起始关节角(度), 后6个=目标位姿 x y z roll pitch yaw
     参数(节点/CLI外通过LineQPPlanner构造函数调):
         v_lin=0.05 m/s, a_lin=0.2 m/s², rate=20Hz, 关节步长限幅按1.0 rad/s
 """
@@ -33,7 +37,7 @@ class LineQPPlanner:
                  dt=0.05, v_lin=0.05, a_lin=0.20,
                  qd_max=1.0, eps=1e-4,
                  track_pos_tol=5e-3, track_ori_tol=0.10,
-                 inner_iter=8):
+                 inner_iter=30):
         self.kin = kin or PiperKin()
         self.dt = dt
         self.v_lin = v_lin
@@ -42,7 +46,7 @@ class LineQPPlanner:
         self.eps = eps                # 阻尼(奇异附近软化)
         self.track_pos_tol = track_pos_tol
         self.track_ori_tol = track_ori_tol
-        self.inner_iter = inner_iter   # 每航点QP内层迭代次数
+        self.inner_iter = inner_iter   # 每航点QP内层迭代次数(奇异位形起步需要更多次)
 
         # 待执行J·Δq逼近当前与期望位姿残差e + 关节角Δq最小变化 = min ‖J·Δq − e‖² + ε‖Δq‖² = min Δqᵀ(JᵀJ + εI)Δq − 2(Jᵀe)ᵀΔq + 常数项(eᵀe) -> mim xᵀPx + 2qvᵀx，I为单位阵，常数项(eᵀe)取决于插值密度
         # s.t. lbx≤Δq≤ubx(关节限位), |Δq|≤lim(限速)
@@ -55,11 +59,16 @@ class LineQPPlanner:
         prob = {'x': x, 'p': casadi.vertcat(casadi.reshape(P, -1, 1), qv),
                 'f': f, 'g': x}
         try:
+            # casadi的osqp接口不认 verbose:False(bool), 必须把OSQP自身的 verbose
+            # 以数值形式塞进 'osqp' 子字典, 否则每次solve都会把迭代表打到stdout,
+            # 真机20Hz流式执行时会把roslaunch日志彻底淹没
             self._qp = casadi.qpsol('qp', 'osqp', prob,
-                                     {'error_on_fail': False, 'verbose': False})
+                                     {'error_on_fail': False, 'verbose': False,
+                                      'print_time': False, 'osqp': {'verbose': 0}})
         except Exception:
             self._qp = casadi.qpsol('qp', 'qrqp', prob,
-                                     {'error_on_fail': False, 'verbose': False})
+                                     {'error_on_fail': False, 'verbose': False,
+                                      'print_time': False})
 
     def _solve_step(self, J, e, q):
         P = J.T @ J + self.eps * np.eye(6)
@@ -178,18 +187,32 @@ class LineQPPlanner:
 
 def main():
     args = [float(a) for a in sys.argv[1:]]
-    if len(args) != 6:
+    if len(args) == 6:          # 只给目标: 从零位形起步
+        q_start = np.zeros(6)
+        goal = args
+    elif len(args) == 12:       # 前6个=起始关节角(度), 后6个=目标位姿
+        q_start = np.deg2rad(args[:6])
+        goal = args[6:]
+    else:
         print(__doc__)
         sys.exit(2)
     kin = PiperKin()
     planner = LineQPPlanner(kin)
-    T_goal = se3_from_xyzrpy(args[:3], args[3:6])
-    traj, dts, stats = planner.plan(np.zeros(6), T_goal)
+    T_goal = se3_from_xyzrpy(goal[:3], goal[3:6])
+    try:
+        traj, dts, stats = planner.plan(q_start, T_goal)
+    except RuntimeError as ex:
+        print("A规划失败(安全中止): %s" % ex)
+        print("提示: 起点%s 可能贴近奇异/工作空间边界, 换一个真实起始关节角或用12参数指定"
+              % np.round(np.degrees(q_start), 1).tolist())
+        sys.exit(1)
     print("A(直线+逐点QP) 规划结果:")
+    print("  起点 q(deg): %s" % np.round(np.degrees(q_start), 1).tolist())
+    print("  目标 xyz: %s" % np.round(goal[:3], 4).tolist())
     print("  航点数 %d, 时长 %.2fs" % (stats["steps"], stats["duration"]))
     print("  末端直线度: 最大偏离 %.5f m" % stats["max_line_deviation"])
     print("  终点误差: pos %.5f m, ori %.5f rad" % (stats["final_pos_err"], stats["final_ori_err"]))
-    print("  最大关节步长 %.4f rad (限幅 %.4f)" % (stats["max_dq"], 1.0 * 0.05))
+    print("  最大关节步长 %.4f rad (限幅 %.4f)" % (stats["max_dq"], planner.qd_max * planner.dt))
     print("  末点 q(deg): %s" % np.round(np.degrees(traj[-1]), 1).tolist())
 
 

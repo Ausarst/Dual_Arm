@@ -19,13 +19,13 @@ class ArmposeServer:
         self.sub_custom_cmd = rospy.Subscriber("joy_custom_cmd", String, self.handle_joy_custom_cmd, queue_size=10)
         self.sub_pose = rospy.Subscriber("/phantom/phantom/pose", PoseStamped, self.touch_pose_cb, queue_size=1)
         self.sub_button = rospy.Subscriber("/phantom/phantom/button", OmniButtonEvent, self.touch_button_cb, queue_size=1)
-        self.sub_arm_pose = rospy.Subscriber("/end_pose", PoseStamped, self.arm_pose_cb, queue_size=1)
-        self.arm_pose_pub = rospy.Publisher("/pos_cmd", PosCmd, queue_size=1)
-        self.arm_joint_pub = rospy.Publisher("/joint_ctrl_single", JointState, queue_size=1)
-        self.pub_pose_vis_act = rospy.Publisher("/vis_act_pose", PoseStamped, queue_size=1)
-        self.pub_pose_vis_touchct = rospy.Publisher("/vis_touch_ct_pose", PoseStamped, queue_size=1)
+        self.sub_arm_pose = rospy.Subscriber("end_pose", PoseStamped, self.arm_pose_cb, queue_size=1)
+        self.arm_pose_pub = rospy.Publisher("pos_cmd", PosCmd, queue_size=1)
+        self.arm_joint_pub = rospy.Publisher("joint_ctrl_single", JointState, queue_size=1)
+        self.pub_pose_vis_act = rospy.Publisher("vis_act_pose", PoseStamped, queue_size=1)
+        self.pub_pose_vis_touchct = rospy.Publisher("vis_touch_ct_pose", PoseStamped, queue_size=1)
         self.joy_relat_posecmd = rospy.Subscriber("joy_relat_posecmd", Float32MultiArray, self.joy_relat_posecmd_cb, queue_size=3)
-        self.gripper_service = rospy.ServiceProxy('/gripper_srv', Gripper) # newcode
+        self.gripper_service = rospy.ServiceProxy('gripper_srv', Gripper) # newcode
 
         self.arm_pose = None
         self.touch_pose = None
@@ -84,18 +84,23 @@ class ArmposeServer:
         print('delta_pose', msg.data)
         arm_pose_curr = self.arm_pose
         joy_euler = msg.data[3:6]
-        arm_pose_euler = transformations.euler_from_quaternion([arm_pose_curr.pose.orientation.x,
-                                                                    arm_pose_curr.pose.orientation.y,
-                                                                    arm_pose_curr.pose.orientation.z,
-                                                                    arm_pose_curr.pose.orientation.w])
-        arm_pose_new_euler = [arm_pose_euler[0] + joy_euler[0],
-                                   arm_pose_euler[1] + joy_euler[1],
-                                   arm_pose_euler[2] + joy_euler[2]]
         joy_pos = msg.data[0:3]
+
+        # 不要在欧拉角上直接加增量: pitch=±90° 时是万向节, 加过 90° 会得到
+        # 非规范的 RPY(如 101.5°), 固件/IK 不接受, 表现就是“按向下没反应”。
+        # 这里按 base 系复合旋转, 再转回规范 RPY: 水平 Ry(90°) + 向下 0.2 rad
+        # 会得到 (pi, 78.5°, pi) 这种 pitch<90° 的等价表示。
+        q = arm_pose_curr.pose.orientation
+        R_cur = transformations.quaternion_matrix([q.x, q.y, q.z, q.w])[:3, :3]
+        R_delta = transformations.euler_matrix(
+            joy_euler[0], joy_euler[1], joy_euler[2], 'sxyz')[:3, :3]
+        R_new = R_delta @ R_cur              # base-frame 增量
+        arm_pose_new_euler = transformations.euler_from_matrix(R_new, 'sxyz')
+
         arm_pose_new_pos = [arm_pose_curr.pose.position.x + joy_pos[0],
                             arm_pose_curr.pose.position.y + joy_pos[1],
                             arm_pose_curr.pose.position.z + joy_pos[2]]
-        self.arm_servo_pose(arm_pose_new_pos + arm_pose_new_euler)
+        self.arm_servo_pose(arm_pose_new_pos + list(arm_pose_new_euler))
 
     def rotate_orientation_x_90_ori(self, pose_msg):
         # Extract position

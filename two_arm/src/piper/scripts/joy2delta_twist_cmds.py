@@ -51,17 +51,17 @@ def main():
     global hand_service
     # Initialize ROS node
     rospy.init_node('twist_publisher', anonymous=True)
-    rospy.wait_for_service('/gripper_srv')
-    gripper_service = rospy.ServiceProxy('/gripper_srv', Gripper)
-    hand_service = rospy.ServiceProxy('/stop_srv', Empty)
+    rospy.wait_for_service('gripper_srv')
+    gripper_service = rospy.ServiceProxy('gripper_srv', Gripper)
+    hand_service = rospy.ServiceProxy('stop_srv', Empty)
 
     # Create a publisher for the /servo_server/delta_twist_cmds topic
-    pub = rospy.Publisher('/servo_server/delta_twist_cmds', TwistStamped, queue_size=10)
+    pub = rospy.Publisher('servo_server/delta_twist_cmds', TwistStamped, queue_size=10)
     joy_relat_posecmd_pub = rospy.Publisher("joy_relat_posecmd", Float32MultiArray, queue_size=3)
     custom_msg_pub = rospy.Publisher("joy_custom_cmd", String, queue_size=3)
     
     # Subscribe to the joystick's /joy topic
-    rospy.Subscriber("/joy", Joy, joy_callback)
+    rospy.Subscriber("joy", Joy, joy_callback)
 
     # Set the publishing rate
     rate = rospy.Rate(50)  # 100 Hz

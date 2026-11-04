@@ -64,6 +64,10 @@ class FakePiper:
 
         rospy.Subscriber("/%s/pos_cmd" % self.arm_ns, PosCmd,
                          self.pos_callback, queue_size=1, tcp_nodelay=True)
+        # 关节流式执行(dry-run跑 motion_a/line_test_real 用): 直接吃6关节目标,
+        # 复用下面的0.5s线性过渡来模拟"固件滞后", 到位判定仍靠joint_states反馈
+        rospy.Subscriber("/%s/joint_ctrl_single" % self.arm_ns, JointState,
+                         self.joint_callback, queue_size=1, tcp_nodelay=True)
         rospy.Service("/%s/gripper_srv" % self.arm_ns, Gripper,
                       self.handle_gripper_service)
 
@@ -123,6 +127,17 @@ class FakePiper:
                       self.arm_ns, pos_data.x, pos_data.y, pos_data.z,
                       pos_data.roll, pos_data.pitch, pos_data.yaw,
                       np.round(np.degrees(q_sol), 1).tolist())
+
+    def joint_callback(self, msg):
+        """关节流式目标: 只取前6个, 夹爪关节忽略"""
+        q = np.asarray(msg.position[:6], dtype=float)
+        if q.shape[0] != 6 or not np.all(np.isfinite(q)):
+            rospy.logwarn("[%s fake] joint_ctrl_single 需要6个有限关节角", self.arm_ns)
+            return
+        q = np.clip(q, J_LO, J_HI)
+        self.q_start = self.q_now.copy()
+        self.q_target = q
+        self.move_t0 = rospy.Time.now()
 
     def handle_gripper_service(self, req):
         rospy.loginfo("[%s fake] gripper_srv called: angle=%.4f effort=%.2f code=%d",

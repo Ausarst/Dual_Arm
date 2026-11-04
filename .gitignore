@@ -6,3 +6,10 @@ __pycache__/
 
 # backup archive残留, 不入库(HGGD.zip 152MB超GitHub单文件限制)
 *.zip
+
+# 本地标定数据/临时目录，不入库
+calib_data/
+.calib_tmp/
+
+# 第三方 RealSense 源码（本地 clone，不是本仓库子模块）
+two_arm/src/realsense-ros/

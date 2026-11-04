@@ -1,14 +1,30 @@
 <launch>
-  <!-- Camera bringup bound to one arm:
-       - driver topics/frames renamed to {camera}/* and {camera}_* via rs_camera_hggd.launch
-       - mount bridge TF {parent_link} -> {camera}_link, values = hand-eye mount of the camera
-         on that arm's link6 (same numbers as arm_with_camera.urdf.xacro)
-       HGGD side matches via: rosservice call /trigger_inference/{camera}
+  <!-- 单臂自包含相机启动：
+       - 通过 rs_camera_hggd.launch 把驱动话题/帧改到 {camera}/* 和 {camera}_*
+       - 发布安装桥 TF {parent_link} -> {camera}_link，值为该臂 link6 上的
+         相机工作区手眼均值（依据见 2arm_camera_rviz.launch）
+       HGGD 侧用 rosservice call /trigger_inference/{camera} 对应
+
+       注意：static_transform_publisher 的参数顺序是 x y z yaw pitch roll。
+       所以下面的 mount_rpy 是 yaw pitch roll，不是 roll pitch yaw：
+         rpy(roll,pitch,yaw)=[-8.924,-88.585,12.045] 度
+         args(yaw,pitch,roll)=[0.21023,-1.54610,-0.15576] rad
+       x=-0.05049，y=0.015286，z=0.060。z 沿用之前粗测值；
+       不用自由手眼 z（0.080~0.093），因为 z 是弱观测/不可观测方向。
+
+       xacro 的 [-0.043,0,0.054] 是 link6->camera_bottom_screw_frame，
+       不是此桥的 camera_link；完整链还要加
+       bottom_screw->camera_link [0.0106,0.0175,0.0125]。
   -->
   <arg name="camera" default="arm1_cam"/>
   <arg name="parent_link" default="arm1/link6"/>
+  <arg name="mount_xyz" default="-0.05049 0.015286 0.06"/>
+  <arg name="mount_rpy" default="0.21023 -1.54610 -0.15576"/>
+
+  <!-- 之前的粗测安装（仅保留作对照，不要使用）：
   <arg name="mount_xyz" default="-0.055 0 0.06"/>
   <arg name="mount_rpy" default="0 -1.5708 0"/>
+  -->
 
   <include file="$(find realsense2_camera)/launch/rs_camera_hggd.launch">
     <arg name="camera" value="$(arg camera)"/>

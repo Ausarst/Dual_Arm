@@ -1,6 +1,17 @@
 <launch>
-  <node name="joy_arm_node" pkg="joy" type="joy_node" output="screen">
-  </node>
-  <node name="joy_arm_twist_node" pkg="piper" type="joy2delta_twist_cmds.py" output="screen">
-  </node>
+  <!-- 独立手柄遥操作 launch (不再由 all_start_*_piper.launch 启动)
+       用法:
+         roslaunch piper rt_armpose.launch                 # 单臂/无前缀(prefix=/), 话题 /joy /pos_cmd ...
+         roslaunch piper rt_armpose.launch prefix:=arm1    # 双臂中控 arm1, 话题 /arm1/joy /arm1/pos_cmd ...
+         roslaunch piper rt_armpose.launch prefix:=arm2
+       注意: 同一时间只起一个实例; 两个 joy_node 会抢 /dev/input/js0。
+       节点内话题/服务均已改为相对名, 由 prefix 命名空间解析。
+  -->
+  <arg name="prefix" default="/"/>
+
+  <group ns="$(arg prefix)">
+    <node name="joy_arm_node" pkg="joy" type="joy_node" output="screen"/>
+    <node name="joy_arm_twist_node" pkg="piper" type="joy2delta_twist_cmds.py" output="screen"/>
+    <node name="agile_armpose_node" pkg="piper" type="agile_armpose.py" output="screen"/>
+  </group>
 </launch>
