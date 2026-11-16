@@ -1,0 +1,15 @@
+# 触发指定物体的 HGGD 抓取。
+# arm_mode: "single" 单臂兜底；"dual" 双臂配对
+# label:    YOLO/SAM 的类别名，例如 "cup"
+# id:       object_id_mask 里的 id，例如 1
+#
+# 单行调用（推荐）:
+# rosservice call /arm1_cam/trigger_object_inference \
+#   "{arm_mode: 'single', label: 'cup', id: 1}"
+string arm_mode
+string label
+int32 id
+---
+bool success
+string message
+string result_json

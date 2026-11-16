@@ -426,6 +426,33 @@ class HGGDCallback:
             rospy.logwarn("ignore pose from camera '%s' (this instance expects '%s')",
                           cam_of_msg, self.cam_ns)
             return
+        # 新的 object_serv 已经在服务端完成筛选，直接给 selected（臂基系）。
+        # 这里不再重复 select_grasp；旧格式仍然兼容 grasps。
+        if isinstance(data, dict) and data.get("selected"):
+            sel = data["selected"]
+            pose = PoseStamped()
+            pose.header.stamp = rospy.Time.now()
+            pose.header.frame_id = sel.get("frame_id", self.arm_base_frame)
+            pose.pose.position.x = float(sel["position"][0])
+            pose.pose.position.y = float(sel["position"][1])
+            pose.pose.position.z = float(sel["position"][2])
+            pose.pose.orientation.x = float(sel["orientation"][0])
+            pose.pose.orientation.y = float(sel["orientation"][1])
+            pose.pose.orientation.z = float(sel["orientation"][2])
+            pose.pose.orientation.w = float(sel["orientation"][3])
+            self.pose_armbase = pose
+            self.width = float(sel.get("width", 0.0))
+            self.grasp_score = float(sel.get("score", 0.0))
+            self.selected_index = int(sel.get("index", -1))
+            if self.filter_only:
+                rospy.loginfo("filter_only=True: 使用 object_serv 选中位姿，不执行")
+                self.pose_ready = False
+                return
+            rospy.loginfo("object_serv selected: score=%.3f width=%.4f，进入 pipeline",
+                          self.grasp_score, self.width)
+            self.pose_ready = True
+            return
+
         grasps = data.get("grasps") or []
         if not grasps:
             rospy.logwarn("HGGD returned empty grasp list, skip")
