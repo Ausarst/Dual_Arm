@@ -29,3 +29,6 @@ HGGD/weights/
 
 # large local captures
 *.bag
+
+# local tools
+.tools/

@@ -1,0 +1,4 @@
+dag/checkpoint/model_epoch_0359_iter_211091.pth filter=lfs diff=lfs merge=lfs -text
+HGGD/sam_b.pt filter=lfs diff=lfs merge=lfs -text
+HGGD/sam2.1_b.pt filter=lfs diff=lfs merge=lfs -text
+HGGD/weights/clip/ViT-B-32.pt filter=lfs diff=lfs merge=lfs -text
