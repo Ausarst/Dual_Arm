@@ -87,6 +87,11 @@ class ObjectPipelineConfig:
     rotation_num: int = 1
     min_object_pixels: int = 200
     min_points: int = 32
+    # single 模式的中心来源：
+    #   "heatmap"   = 原来的 loc_map top-k
+    #   "mask_grid" = 物体 mask 内的 cls_mask/offset 网格（用于覆盖瓶身中下部）
+    single_center_mode: str = "heatmap"
+    grid_center_max: int = 256
     device: str = "cuda"
 
 
@@ -239,6 +244,68 @@ class HGGDObjectPipeline:
         x = torch.concat([depth_in[None], rgb_in], 1).to(self.device)
         return view_points, xyzs, x, ori_depth, helper
 
+    def _detect_2d_from_mask_grid(self, mask, cls_mask, theta_offset,
+                                  depth_offset, width_offset, cfg):
+        """单臂 dense 版本：物体 mask 内每个 cls 网格取一个中心。
+
+        不使用 loc_map top-k；只使用第一网络的 cls_mask/offset。
+        返回 RectGraspGroup，后续仍然走 data_process -> localnet。
+        """
+        from dataset.grasp import RectGraspGroup
+
+        # cls_mask/offset 的空间尺寸，例如 (80,45)：
+        # 第一空间轴是 u，第二是 v，不要写反。
+        cls_u_dim, cls_v_dim = cls_mask.shape[-2], cls_mask.shape[-1]
+        mask_cls = mask_to_heatmap(
+            mask, cls_u_dim, cls_v_dim, mask.shape[0], mask.shape[1], dilate=0)
+        cells = np.argwhere(mask_cls)  # (N,2)，顺序是 (u_cls, v_cls)
+        if len(cells) == 0:
+            return RectGraspGroup()
+        if len(cells) > cfg.grid_center_max:
+            # 只按 cls 分数保留前 grid_center_max 个，避免一次跑太多
+            vals = np.array([float(cls_mask[:, int(u), int(v)].max())
+                             for u, v in cells])
+            keep = np.argsort(vals)[-cfg.grid_center_max:]
+            cells = cells[keep]
+
+        ratio = int(round(cfg.input_w / cls_u_dim))
+        centers, thetas, widths, depths, scores = [], [], [], [], []
+        for u_c, v_c in cells:
+            u_c, v_c = int(u_c), int(v_c)
+            cls_vec = cls_mask[:, u_c, v_c]
+            anchor = int(np.argmax(cls_vec))
+            da = float(theta_offset[anchor, u_c, v_c])
+            # offset 的第一个维度是 anchor_k，必须和 theta 使用同一个 anchor。
+            # 原实现取 [0,u,v] 会把所有中心都当成第 0 个角度 anchor 的深度/宽度。
+            if depth_offset.ndim == 2:
+                dz = float(depth_offset[u_c, v_c])
+                dw = float(width_offset[u_c, v_c])
+            else:
+                dz = float(depth_offset[anchor, u_c, v_c])
+                dw = float(width_offset[anchor, u_c, v_c])
+
+            # 与 jit_detect_2d 完全相同的解码公式
+            theta = (np.pi / cfg.anchor_k) * (anchor + da + 0.5) - np.pi / 2
+            depth = dz * cfg.anchor_z * 2.0
+            width = cfg.anchor_w * np.exp(dw)
+
+            # 高分辨率中心：一个 cls 单元对应 ratio×ratio 个 loc_map 像素
+            centers.append([u_c * ratio + ratio // 2,
+                            v_c * ratio + ratio // 2])
+            thetas.append(theta)
+            widths.append(width)
+            depths.append(depth)
+            scores.append(float(cls_vec[anchor]))
+
+        return RectGraspGroup(
+            centers=np.asarray(centers, dtype=np.int64),
+            heights=np.full((len(centers),), 25),
+            widths=np.asarray(widths, dtype=float),
+            depths=np.asarray(depths, dtype=float),
+            scores=np.asarray(scores, dtype=float),
+            thetas=np.asarray(thetas, dtype=float),
+        )
+
     @torch.no_grad()
     def infer(self, rgb: np.ndarray, depth: np.ndarray, K: np.ndarray,
               objects: Sequence[ObjectMask],
@@ -329,16 +396,23 @@ class HGGDObjectPipeline:
 
             for side, loc_side in side_specs:
                 loc_side_np = loc_side[0, 0].detach().cpu().numpy()
-                rect = detect_2d_grasp(
-                    loc_side_np, cls_mask, theta_offset, height_offset, width_offset,
-                    ratio=cfg.ratio, anchor_k=cfg.anchor_k, anchor_w=cfg.anchor_w,
-                    anchor_z=cfg.anchor_z, mask_thre=cfg.heatmap_thres,
-                    center_num=cfg.center_num, grid_size=cfg.grid_size,
-                    grasp_nms=cfg.grasp_nms, rotation_num=cfg.rotation_num,
-                    reduce="max")
-                print("[object_pipeline] obj", obj.object_id, "side", side,
-                      "loc_side sum/max", float(loc_side.sum()), float(loc_side.max()),
-                      "rect", rect.size)
+                if arm_mode == "single" and cfg.single_center_mode == "mask_grid":
+                    # 单臂 dense：物体 mask 内的 cls 网格，每格取 top-1 anchor。
+                    rect = self._detect_2d_from_mask_grid(
+                        mask, cls_mask, theta_offset, height_offset, width_offset, cfg)
+                    print("[object_pipeline] obj", obj.object_id, "side", side,
+                          "mask_grid cells", rect.size)
+                else:
+                    rect = detect_2d_grasp(
+                        loc_side_np, cls_mask, theta_offset, height_offset, width_offset,
+                        ratio=cfg.ratio, anchor_k=cfg.anchor_k, anchor_w=cfg.anchor_w,
+                        anchor_z=cfg.anchor_z, mask_thre=cfg.heatmap_thres,
+                        center_num=cfg.center_num, grid_size=cfg.grid_size,
+                        grasp_nms=cfg.grasp_nms, rotation_num=cfg.rotation_num,
+                        reduce="max")
+                    print("[object_pipeline] obj", obj.object_id, "side", side,
+                          "loc_side sum/max", float(loc_side.sum()), float(loc_side.max()),
+                          "rect", rect.size)
                 if rect.size == 0:
                     continue
 

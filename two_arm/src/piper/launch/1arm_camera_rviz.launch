@@ -1,0 +1,71 @@
+<launch>
+  <!-- 单臂一站式启动：机械臂 + 相机 + robot_state_publisher + world/安装桥 TF + rviz。
+
+       与 2arm_camera_rviz.launch 的区别：
+         - 只启动一条 arm1；
+         - 相机用 rs_camera_arm.launch（驱动 + arm1/link6 -> arm1_cam_link 安装桥），
+           不要再额外启动 rs_camera_hggd.launch / 2arm_camera_rviz.launch，避免重复；
+         - 机械臂节点放在 ns=arm1 下，话题变成 /arm1/pos_cmd、/arm1/joint_states_*，
+           所以手柄遥操作要用 rt_armpose.launch prefix:=arm1；
+         - 抓取脚本用 hggd_endpose_dual_arm.py _arm_ns:=arm1（该脚本本身是单臂实例化）。
+
+       单臂启动：
+         roslaunch piper 1arm_camera_rviz.launch can_port:=can0 camera:=arm1_cam
+         roslaunch piper rt_armpose.launch prefix:=arm1
+         rosrun piper hggd_endpose_dual_arm.py _arm_ns:=arm1 _cam_ns:=arm1_cam _filter_only:=true
+
+       rviz 配置：默认复用 piper_description/rviz/arm_camera.rviz；
+       用户自己保存单臂配置后，用 rviz_config:=/path/to/xxx.rviz 覆盖。
+       不需要新建 arm_camera_single.rviz。
+  -->
+  <arg name="arm_ns" default="arm1"/>
+  <arg name="can_port" default="can0"/>
+  <arg name="camera" default="arm1_cam"/>
+  <arg name="auto_enable" default="false"/>
+  <arg name="gripper_val_mutiple" default="1"/>
+  <arg name="girpper_exist" default="true"/>
+
+  <arg name="parent_link" default="$(arg arm_ns)/link6"/>
+  <arg name="mount_xyz" default="-0.05049 0.015286 0.06"/>
+  <arg name="mount_rpy" default="0.21023 -1.54610 -0.15576"/>
+
+  <arg name="rviz" default="true"/>
+  <arg name="rviz_config" default="$(find piper_description)/rviz/arm_camera.rviz"/>
+
+  <!-- 机械臂主节点 + RSP；放在 arm_ns 下，和 rt_armpose prefix 对齐 -->
+  <group ns="$(arg arm_ns)">
+    <include file="$(find piper)/launch/all_start_single_piper.launch">
+      <arg name="can_port" value="$(arg can_port)"/>
+      <arg name="auto_enable" value="$(arg auto_enable)"/>
+      <arg name="gripper_val_mutiple" value="$(arg gripper_val_mutiple)"/>
+      <arg name="girpper_exist" value="$(arg girpper_exist)"/>
+    </include>
+
+    <param name="robot_description"
+           command="$(find xacro)/xacro $(find piper)/urdf/arm_with_camera.urdf.xacro"/>
+
+    <node name="robot_state_publisher" pkg="robot_state_publisher"
+          type="robot_state_publisher" output="screen">
+      <!-- hggd_endpose 节点发布 joint_states_hggd（真实关节 + 虚拟夹爪） -->
+      <!-- <remap from="joint_states" to="joint_states_single"/> -->
+      <remap from="joint_states" to="joint_states_hggd"/>
+      <param name="tf_prefix" value="$(arg arm_ns)"/>
+    </node>
+  </group>
+
+  <!-- 单相机驱动 + arm/link6 -> cam_link 安装桥；不要和 2arm_camera_rviz 同时起 -->
+  <include file="$(find piper)/launch/rs_camera_arm.launch">
+    <arg name="camera" value="$(arg camera)"/>
+    <arg name="parent_link" value="$(arg parent_link)"/>
+    <arg name="mount_xyz" value="$(arg mount_xyz)"/>
+    <arg name="mount_rpy" value="$(arg mount_rpy)"/>
+  </include>
+
+  <!-- 单臂世界基座：identity；多臂时 world_to_armX_base 才需要偏移 -->
+  <node pkg="tf2_ros" type="static_transform_publisher"
+        name="world_to_$(arg arm_ns)_base"
+        args="0 0 0 0 0 0 world $(arg arm_ns)/arm_base"/>
+
+  <node if="$(arg rviz)" name="rviz" pkg="rviz" type="rviz"
+        args="-d $(arg rviz_config)" output="screen"/>
+</launch>

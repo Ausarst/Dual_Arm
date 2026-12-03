@@ -65,7 +65,7 @@ from object_pairing import pair_object_candidates
 from object_pipeline import (HGGDObjectPipeline, ObjectMask,
                              ObjectPipelineConfig)
 from single_arm_filter import (TOOL_FIXUP, SingleArmFilterConfig,
-                               select_single_grasp)
+                               format_config_table, select_single_grasp)
 
 
 def points_from_mask(depth, K, mask):
@@ -296,6 +296,8 @@ class ObjectServ:
             grasp_nms=int(rospy.get_param("~grasp_nms", 6)),
             min_object_pixels=int(rospy.get_param("~min_object_pixels", 200)),
             min_points=int(rospy.get_param("~min_points", 32)),
+            single_center_mode=str(rospy.get_param("~single_center_mode", "heatmap")),
+            grid_center_max=int(rospy.get_param("~grid_center_max", 256)),
             heatmap_thres=float(rospy.get_param("~heatmap_thres", 0.001)),
             local_thres=float(rospy.get_param("~local_thres", 0.001)),
             device=rospy.get_param("~device", "cuda"),
@@ -322,14 +324,23 @@ class ObjectServ:
             yaw_max_deg=float(rospy.get_param("~yaw_max_deg", 80.0)),
             horizontal_min=float(rospy.get_param("~horizontal_min", 0.20)),
             relay_backdist=float(rospy.get_param("~relay_backdist", 0.15)),
-            w_view=float(rospy.get_param("~w_view", 0.35)),
-            w_score=float(rospy.get_param("~w_score", 0.35)),
-            w_center=float(rospy.get_param("~w_center", 0.30)),
+            w_view=float(rospy.get_param("~w_view", 0.30)),
+            w_score=float(rospy.get_param("~w_score", 0.25)),
+            w_center=float(rospy.get_param("~w_center", 0.15)),
+            w_normal=float(rospy.get_param("~w_normal", 0.25)),
+            w_parallel=float(rospy.get_param("~w_parallel", 0.05)),
+            finger_length=float(rospy.get_param("~finger_length", 0.07)),
+            finger_height=float(rospy.get_param("~finger_height", 0.02)),
+            contact_max_snap=float(rospy.get_param("~max_surface_dist", 0.02)),
+            sep_min=float(rospy.get_param("~sep_min", 0.02)),
+            normal_k=int(rospy.get_param("~normal_k", 20)),
+            debug_all_candidates=bool(rospy.get_param("~debug_all_candidates", False)),
             ws_r_min=float(rospy.get_param("~ws_r_min", 0.10)),
             ws_r_max=float(rospy.get_param("~ws_r_max", 0.60)),
             ws_z_min=float(rospy.get_param("~ws_z_min", 0.00)),
             ws_z_max=float(rospy.get_param("~ws_z_max", 0.50)),
         )
+        print(format_config_table(self.single_cfg))
 
         self.pub = rospy.Publisher("/%s/object_grasps_raw" % self.cam_ns,
                                    String, queue_size=1)
@@ -680,13 +691,38 @@ class ObjectServ:
                 # d0 = 0.5 * 物体包围盒对角线；只用它归一化中心距离。
                 if target_points is None or len(target_points) < 10:
                     return TriggerObjectResponse(False, "target points too few", "")
-                lo = target_points.min(axis=0)
-                hi = target_points.max(axis=0)
-                object_center = 0.5 * (lo + hi)
-                d0 = 0.5 * float(np.linalg.norm(hi - lo))
-                d0 = max(d0, 0.01)
-                rospy.loginfo("single score: object_center=%s d0=%.3f",
-                              np.round(object_center, 3), d0)
+
+                # 单臂评分用的物体中心：不要用可见点云均值/AABB，
+                # 点云在桌面、遮挡、边缘处分布很不均匀。
+                # 这里用 mask 的 2D 质心 + mask 内有效深度的平均值反投影。
+                mask_t = objects[0].mask.astype(bool)
+                ys, xs = np.nonzero(mask_t)
+                if len(xs) == 0:
+                    return TriggerObjectResponse(False, "empty target mask", "")
+                u_c = float(xs.mean())
+                v_c = float(ys.mean())
+                valid_d = depth[mask_t]
+                valid_d = valid_d[valid_d > 0]
+                if len(valid_d) == 0:
+                    return TriggerObjectResponse(False, "no valid target depth", "")
+                z_c = float(valid_d.mean()) / 1000.0
+                fx, fy = float(K[0, 0]), float(K[1, 1])
+                cx, cy = float(K[0, 2]), float(K[1, 2])
+                object_center = np.array([
+                    (u_c - cx) * z_c / fx,
+                    (v_c - cy) * z_c / fy,
+                    z_c,
+                ])
+                # d0 用 mask 2D bbox 在平均深度处反投影的对角线/2，
+                # 避免点云飞点把 d0 放大。
+                u_min, u_max = float(xs.min()), float(xs.max())
+                v_min, v_max = float(ys.min()), float(ys.max())
+                w_obj = (u_max - u_min) * z_c / fx
+                h_obj = (v_max - v_min) * z_c / fy
+                d0 = max(0.5 * float(np.hypot(w_obj, h_obj)), 0.01)
+                rospy.loginfo(
+                    "single score: mask_uv=(%.1f,%.1f) z=%.3f center=%s d0=%.3f",
+                    u_c, v_c, z_c, np.round(object_center, 3), d0)
                 single = select_single_grasp(
                     result["candidates"], self.single_cfg,
                     cam_frame=self.cam_frame,
@@ -695,7 +731,8 @@ class ObjectServ:
                     cam_K=K, cam_width=self.cam_width,
                     cam_height=self.cam_height,
                     object_center=object_center,
-                    object_scale=d0)
+                    object_scale=d0,
+                    object_points=target_points)
                 if not single.ok:
                     return TriggerObjectResponse(False, single.message, "")
                 p = single.pose.pose

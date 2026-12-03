@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""RGB-D 多视角建图节点。
+
+流程：
+    RGB-D
+    -> ORB 特征 + 描述子匹配
+    -> 3D-3D RANSAC/Umeyama
+    -> T_VO
+    -> 帧到模型 ICP
+    -> T_ICP
+    -> TSDF
+    -> 最后 YOLO/SAM2 裁剪物体
+
+注意：
+- 第一版假设物体静止；
+- 位姿约定 T_w_c：相机 -> 世界；
+- VO 输出 T_prev_to_cur：上一帧 -> 当前帧；
+- 世界位姿 T_w_cur = T_w_prev @ inv(T_prev_to_cur)。
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+import rospy
+import yaml
+from geometry_msgs.msg import PoseStamped
+from scipy.spatial.transform import Rotation as R
+from sensor_msgs import point_cloud2
+from sensor_msgs.msg import PointCloud2, PointField
+from std_msgs.msg import Header
+
+from frame_to_model_icp import FrameToModelICP, ICPConfig
+from frame_types import Frame
+from object_extract import ObjectSegmenter, crop_model_by_mask
+from rgbd_source import BagRGBDSource, SourceConfig, TopicRGBDSource
+from tsdf_map import TSDFConfig, TSDFMap
+from vo_frontend import VOConfig, VOFrontend
+
+
+def load_yaml(path):
+    if not path:
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def frame_to_camera_points(frame: Frame, stride: int = 2) -> np.ndarray:
+    """当前帧深度 -> 当前相机系点云。"""
+    depth = np.asarray(frame.depth, dtype=np.float64)
+    h, w = depth.shape
+    K = np.asarray(frame.K, dtype=np.float64)
+    ys, xs = np.mgrid[0:h:stride, 0:w:stride]
+    z = depth[ys, xs]
+    valid = (z > 0.05) & np.isfinite(z)
+    if not valid.any():
+        return np.zeros((0, 3))
+    u = xs[valid].astype(np.float64)
+    v = ys[valid].astype(np.float64)
+    z = z[valid]
+    x = (u - K[0, 2]) * z / K[0, 0]
+    y = (v - K[1, 2]) * z / K[1, 1]
+    return np.stack([x, y, z], axis=1)
+
+
+class RGBDMappingNode:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.vo = VOFrontend(VOConfig(**cfg.get("vo", {})))
+        self.icp = FrameToModelICP(ICPConfig(**cfg.get("icp", {})))
+        self.tsdf = TSDFMap(TSDFConfig(**cfg.get("tsdf", {})))
+        self.segmenter = ObjectSegmenter()
+
+        self.prev_frame = None
+        self.T_w_prev = np.eye(4)
+        self.first_frame = None
+        self.first_T_w_c = None
+        self.frame_id = 0
+        self.trajectory = []
+
+        # 性能参数：TSDF 全图提取很贵，不要每帧做。
+        mapping_cfg = cfg.get("mapping", {})
+        self.point_stride = int(mapping_cfg.get("point_stride", 4))
+        self.model_refresh_n = int(mapping_cfg.get("model_refresh_n", 5))
+        self.model_voxel = float(mapping_cfg.get("model_voxel", 0.01))
+        self.frames_since_model = 0
+        self.model_pcd = None
+        self.model_dirty = True
+
+        self.odom_pub = rospy.Publisher(
+            "/mapping/odom", PoseStamped, queue_size=10)
+        self.cloud_pub = rospy.Publisher(
+            "/mapping/points", PointCloud2, queue_size=1, latch=True)
+
+    def _publish_odom(self, T_w_c: np.ndarray, stamp: float):
+        msg = PoseStamped()
+        msg.header.stamp = rospy.Time.from_sec(stamp)
+        msg.header.frame_id = "map"
+        msg.pose.position.x = float(T_w_c[0, 3])
+        msg.pose.position.y = float(T_w_c[1, 3])
+        msg.pose.position.z = float(T_w_c[2, 3])
+        # Open3D 返回的 T 可能是只读 numpy view；
+        # scipy.from_matrix 在这个版本会要求可写 buffer，所以先 copy。
+        R_wc = np.array(T_w_c[:3, :3], dtype=np.float64, copy=True)
+        q = R.from_matrix(R_wc).as_quat()
+        msg.pose.orientation.x = float(q[0])
+        msg.pose.orientation.y = float(q[1])
+        msg.pose.orientation.z = float(q[2])
+        msg.pose.orientation.w = float(q[3])
+        self.odom_pub.publish(msg)
+
+    def _get_model_pcd(self):
+        if self.model_pcd is None or self.model_dirty:
+            pcd = self.tsdf.extract_point_cloud()
+            if len(pcd.points) > 0:
+                pcd = pcd.voxel_down_sample(self.model_voxel)
+            self.model_pcd = pcd
+            self.model_dirty = False
+            self.frames_since_model = 0
+        return self.model_pcd
+
+    def _publish_cloud(self):
+        pcd = self._get_model_pcd()
+        pts = np.asarray(pcd.points)
+        if len(pts) == 0:
+            return
+        header = Header()
+        header.stamp = rospy.Time.now()
+        header.frame_id = "map"
+        fields = [
+            PointField("x", 0, PointField.FLOAT32, 1),
+            PointField("y", 4, PointField.FLOAT32, 1),
+            PointField("z", 8, PointField.FLOAT32, 1),
+            PointField("rgb", 12, PointField.FLOAT32, 1),
+        ]
+        colors = np.asarray(pcd.colors)
+        if len(colors) == len(pts):
+            rgb = (np.clip(colors, 0, 1) * 255).astype(np.uint32)
+            rgb = (rgb[:, 0] << 16) | (rgb[:, 1] << 8) | rgb[:, 2]
+        else:
+            rgb = np.zeros(len(pts), dtype=np.uint32)
+        data = np.zeros(len(pts), dtype=[
+            ("x", np.float32), ("y", np.float32),
+            ("z", np.float32), ("rgb", np.float32)])
+        data["x"], data["y"], data["z"] = pts[:, 0], pts[:, 1], pts[:, 2]
+        data["rgb"] = rgb.astype(np.float32)
+        msg = point_cloud2.create_cloud(header, fields, data)
+        self.cloud_pub.publish(msg)
+
+    def process(self, frame: Frame):
+        self.frame_id += 1
+
+        if self.prev_frame is None:
+            self.first_frame = frame
+            self.first_T_w_c = np.eye(4)
+            self.tsdf.integrate(frame.rgb, frame.depth, frame.K,
+                                self.first_T_w_c)
+            self.prev_frame = frame
+            self.T_w_prev = self.first_T_w_c.copy()
+            self.trajectory.append((frame.stamp, self.T_w_prev.copy()))
+            self._publish_odom(self.T_w_prev, frame.stamp)
+            self.model_dirty = True
+            rospy.loginfo("first frame integrated")
+            return
+
+        vo = self.vo.estimate(self.prev_frame, frame)
+        if not vo.ok:
+            rospy.logwarn(
+                "VO failed: %s (kp_prev=%d kp_cur=%d raw=%d matches=%d inliers=%d)",
+                vo.message, vo.num_kp_prev, vo.num_kp_cur,
+                vo.num_raw_matches, vo.num_matches, vo.num_inliers)
+            return
+
+        # T_prev_to_cur: prev -> cur; 当前帧世界位姿 = T_w_prev @ inv(...)
+        T_w_cur_vo = self.T_w_prev @ np.linalg.inv(vo.T_prev_to_cur)
+
+        model_pcd = self._get_model_pcd()
+        current_points = frame_to_camera_points(
+            frame, stride=self.point_stride)
+        T_w_cur_icp, fitness = self.icp.refine(
+            current_points, model_pcd, T_w_cur_vo)
+        # 统一转成可写且连续的数组，避免 Open3D 只读 view 传到 scipy。
+        T_w_cur_icp = np.array(T_w_cur_icp, dtype=np.float64, copy=True)
+
+        rospy.loginfo("frame %d: matches=%d inliers=%d fitness=%.3f",
+                      self.frame_id, vo.num_matches, vo.num_inliers, fitness)
+
+        self.tsdf.integrate(frame.rgb, frame.depth, frame.K, T_w_cur_icp)
+        self.prev_frame = frame
+        self.T_w_prev = T_w_cur_icp
+        self.trajectory.append((frame.stamp, T_w_cur_icp.copy()))
+        self._publish_odom(T_w_cur_icp, frame.stamp)
+
+        # 模型每 N 帧刷新一次；否则缓存旧模型，避免每帧 extract_point_cloud。
+        self.frames_since_model += 1
+        if self.frames_since_model >= self.model_refresh_n:
+            self.model_dirty = True
+
+        keyframe_cfg = self.cfg.get("keyframe", {})
+        if self.frame_id % int(keyframe_cfg.get("every_n", 10)) == 0:
+            self._publish_cloud()
+
+    def finish(self, out_dir: str):
+        os.makedirs(out_dir, exist_ok=True)
+        self.tsdf.save(os.path.join(out_dir, "map.ply"),
+                       os.path.join(out_dir, "map.obj"))
+
+        with open(os.path.join(out_dir, "trajectory.txt"), "w",
+                  encoding="utf-8") as f:
+            for stamp, T in self.trajectory:
+                vals = " ".join("%.9f" % v for v in T.reshape(-1))
+                f.write("%.6f %s\n" % (stamp, vals))
+
+        rospy.loginfo("saved map/trajectory to %s", out_dir)
+
+        # 最后才做 YOLO/SAM2；实际模型请接入 ObjectSegmenter。
+        try:
+            mask = self.segmenter.predict_mask(self.first_frame.rgb)
+        except NotImplementedError as exc:
+            rospy.logwarn("skip object segmentation: %s", exc)
+            return
+        if mask is None:
+            rospy.logwarn("no object mask")
+            return
+        model_pcd = self._get_model_pcd()
+        obj = crop_model_by_mask(
+            model_pcd,
+            self.first_frame.rgb,
+            self.first_T_w_c,
+            self.first_frame.K,
+            mask,
+        )
+        if len(obj.points) > 0:
+            path = os.path.join(out_dir, "object.ply")
+            import open3d as o3d
+            o3d.io.write_point_cloud(path, obj)
+            rospy.loginfo("saved object cloud: %s", path)
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--config", required=True)
+    p.add_argument("--bag", default="", help="离线 rosbag 路径；空表示实时话题")
+    p.add_argument("--sample-hz", type=float, default=None,
+                   help="离线 bag 恒定采样频率，Hz；0 表示不采样")
+    p.add_argument("--out", default="ros_mapping_out")
+    p.add_argument("--idle-timeout", type=float, default=None,
+                   help="多少秒没有新帧就自动结束；0 表示不自动结束")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    cfg = load_yaml(args.config)
+    rospy.init_node("rgbd_mapping_node", anonymous=True)
+
+    source_cfg = SourceConfig(**cfg.get("camera", {}))
+    if args.bag:
+        offline_cfg = cfg.get("offline", {})
+        sample_hz = (args.sample_hz if args.sample_hz is not None
+                     else float(offline_cfg.get("sample_hz", 0.0)))
+        source = BagRGBDSource(args.bag, source_cfg, sample_hz=sample_hz)
+        rospy.loginfo("loaded bag: %s frames=%d sample_hz=%.2f",
+                      args.bag, len(source.frames), sample_hz)
+    else:
+        source = TopicRGBDSource(source_cfg)
+        rospy.loginfo("subscribe: %s + %s",
+                      source_cfg.color_topic, source_cfg.depth_topic)
+
+    node = RGBDMappingNode(cfg)
+    rate = rospy.Rate(30.0)
+
+    mapping_cfg = cfg.get("mapping", {})
+    idle_timeout = (args.idle_timeout if args.idle_timeout is not None
+                    else float(mapping_cfg.get("idle_timeout", 3.0)))
+    last_frame_wall = time.time()
+    stop_reason = "shutdown"
+
+    while not rospy.is_shutdown():
+        frame = source.next_frame(timeout=0.1)
+        if frame is None:
+            # 直接读 bag：frames 被消费完。
+            if args.bag and getattr(source, "frames", None) == []:
+                stop_reason = "bag finished"
+                break
+            # 实时话题/rosbag play：话题结束后没有新帧。
+            if idle_timeout > 0.0 and (time.time() - last_frame_wall) > idle_timeout:
+                stop_reason = "no frames for %.1fs" % idle_timeout
+                break
+            rate.sleep()
+            continue
+
+        last_frame_wall = time.time()
+        try:
+            node.process(frame)
+        except Exception as exc:
+            rospy.logerr("process frame failed: %s", exc, exc_info=True)
+
+    rospy.loginfo("stopping: %s", stop_reason)
+    node.finish(args.out)
+    rospy.loginfo("finished, output: %s", os.path.abspath(args.out))
+
+
+if __name__ == "__main__":
+    main()

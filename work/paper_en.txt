@@ -1,0 +1,509 @@
+                                                      DAGDiff: Guiding Dual-Arm Grasp Diffusion to Stable and
+                                                                       Collision-Free Grasps
+                                                      Md Faizal Karim1∗ , Vignesh Vembar1∗ , Keshab Patra1 , Gaurav Singh2 , K Madhava Krishna1
+
+
+                                            Abstract— Reliable dual-arm grasping is essential for ma-
+                                         nipulating large and complex objects but remains a chal-
+                                         lenging problem due to stability, collision, and generalization                                                                        DAGDiff
+                                         requirements. Prior methods typically decompose the task into             Noisy Grasp
+                                         two independent grasp proposals, relying on region priors or                 Pairs                               1    Object
+                                         heuristics that limit generalization and provide no principled                                                       Pointcloud
+arXiv:2509.21145v2 [cs.RO] 29 Sep 2025
+
+
+
+
+                                         guarantee of stability. We propose DAGDiff, an end-to-end
+                                         framework that directly denoises to grasp pairs in the SE(3) ×
+                                         SE(3) space. Our key insight is that stability and collision can
+                                         be enforced more effectively by guiding the diffusion process
+                                         with classifier signals, rather than relying on explicit region                                             Stable Grasp
+                                                                                                                       Initialize Noisy
+                                         detection or object priors. To this end, DAGDiff integrates
+                                                                                                               2
+                                                                                                                            Grasps
+                                                                                                                                                         Pairs
+                                         geometry-, stability-, and collision-aware guidance terms that
+                                         steer the generative process toward grasps that are physically
+                                         valid and force-closure compliant. We comprehensively evalu-                                            3   Denoised Grasp
+                                                                                                                                                         Pairs
+                                         ate DAGDiff through analytical force-closure checks, collision
+                                         analysis, and large-scale physics-based simulations, showing
+                                                                                                                   4    Move to PreGrasp   5   Grasp the object            6   Lift the object
+                                         consistent improvements over previous work on these metrics.
+                                         Finally, we demonstrate that our framework generates dual-
+                                         arm grasps directly on real-world point clouds of previously
+                                         unseen objects, which are executed on a heterogeneous dual-
+                                         arm setup where two manipulators reliably grasp and lift them.
+                                         Project Page: dag-diff.github.io/dagdiff/
+
+                                                                  I. I NTRODUCTION
+                                                                                                            Fig. 1: We introduce DAGDiff: Dual-Arm Grasp Diffusion, a diffusion
+                                            Manipulating large, dual-arm relevant objects such as           framework in SE(3)×SE(3) that takes an object point cloud and denoises
+                                         monitors, boxes, or chairs requires not only feasible grasps,      noisy grasp pairs (in shades of red) into stable, collision-free dual-arm grasps
+                                         but also reasoning about force balance and stable interaction      (in shades of green), guided by multi-head outputs. These predicted grasps
+                                                                                                            are further validated through real-world dual-arm executions, where objects
+                                         between both arms. Imagine the task of picking up a monitor.       are grasped and lifted successfully.
+                                         Humans instinctively place their hands on the opposite sides
+                                         of the monitor instead of grasping it at random points to
+                                         balance forces and torques, ensuring stability. For robots,           While these methods have improved robustness and grasp
+                                         however, acquiring this kind of coordination is far more           quality on complex shapes, they are designed for single-arm
+                                         complex [1]. Developing this sense of dual-arm stability           grasps and lack mechanisms to ensure dual-arm stability.
+                                         is essential for moving beyond single-arm grasping toward          Moreover, extending these methods to dual-arm grasping
+                                         coordinated, physically robust manipulation of real-world          is non-trivial, as exhaustive pair search is costly and naive
+                                         objects [2]–[5].                                                   single-arm extensions often yield unstable solutions [17].
+                                            While grasp pose generation has been explored extensively       Furthermore, these methods do not explicitly account for
+                                         in the community, most efforts largely focus on single-arm         collisions and often produce grasps that intersect the object
+                                         settings. Most methods [6]–[11] follow a general recipe of         surface, a problem that becomes increasingly critical for
+                                         curating a paired dataset consisting of ground truth grasps        larger and more geometrically complex shapes. A possible
+                                         evaluated using physics simulators, followed by training           workaround would be to increase the resolution of the
+                                         encoder-decoder style models in a supervised setting. Re-          point cloud or latent representation to capture finer surface
+                                         cently, diffusion models have emerged as powerful generative       details, but this would greatly increase computation without
+                                         frameworks for robotic grasping [12]–[16] due to their ability     guaranteeing collision-free grasps.
+                                         to model complex multimodal distributions. This enables               In this work, we introduce DAGDiff: Dual-Arm Grasp
+                                         them to sample diverse, high-quality grasp poses either            Diffusion, an end-to-end dual-arm grasp generation frame-
+                                         uniformly across the object or constrained to specific parts.      work that leverages diffusion models guided by classifier
+                                           ∗                                                                signals. Our method extends SE(3) diffusion to the dual-
+                                               Equal Contribution
+                                           1   Robotics Research Center, IIIT Hyderabad                     arm setting to generate grasp pairs that are simultaneously
+                                           2   Brown University                                             stable under dual-arm force closure and collision free with
+respect to the object’s surface.                                                      II. R ELATED W ORKS
+   We frame dual-arm grasp generation as the task of gen-         A. Dual-Arm Grasping and Stability
+erating two grasps on the object point cloud, each falling
+in a suitable region, such that they are jointly stable and          Dual-arm grasping requires two parallel-jaw grasps that
+physically valid (by physically valid we mean grasps that         are not only individually stable but also jointly satisfy stabil-
+are collision free, and make stable surface contact with the      ity criteria such as force-closure, i.e., the contact forces must
+object). One of the key challenges is region selection: heuris-   counteract any external wrench on the object [22]. Mesh-
+tic approaches such as choosing farthest regions [12] often       based approaches like [17], [23] address this by densely
+fail when those regions itself are physically incompatible,       sampling single-arm grasps on object meshes and evaluatin
+while VLM-based reasoning [18] remains limited in 3D              g all grasp pairs with a dual-arm force-closure test. While
+and physical understanding [19], [20]. It is further hindered     this ensures stability in simulation, the reliance on complete
+by the fact that graspable regions rarely have semantic           meshes and exhaustive pair evaluation makes these methods
+names, leaving no reliable basis for prediction. In contrast,     impractical for real-world perception and deployment. To
+our approach does not rely on region-specific training but        reduce this combinatorial complexity, CGDF [12] employs a
+instead learns suitable grasp regions implicitly from guid-       part-guided diffusion strategy that generates grasps in the two
+ance signals, and we observe that it naturally discovers the      farthest regions of the point cloud, forming dual-arm pairs.
+right pairs of regions for stable dual-arm grasps (given in       Further, UniDiffGrasp [18] extends this idea by incorporat-
+supplementary video). Specifically, a force-closure module        ing a VLM to identify object parts for dual-arm grasping.
+distinguishes stable from unstable grasp pairs and provides       However, these methods still treat the problem as combining
+gradients that bias the diffusion process toward stability,       two single-arm proposals without explicitly enforcing joint
+while a collision module identifies grasp–object intersections    stability. In contrast, DualAfford [24] directly predicts dual-
+and pushes generated grasps away from collisions. Together,       arm grasp poses through collaborative affordance learning,
+these signals guide the diffusion model to diverse, stable, and   generating one gripper’s grasp conditioned on the other.
+physically valid dual-arm grasps.                                 While this captures inter-gripper dependencies, the method
+                                                                  relies on object category-specific training and an intricate
+   Our evaluation demonstrates the effectiveness of the pro-      pipeline, which limits its generalization. To overcome these
+posed method in generating stable grasps within a dual-           issues, we propose an end-to-end diffusion framework to
+arm setup. Analytical evaluation based on dual-arm force-         implicitly learn the distribution of stable dual-arm grasps
+closure criteria [17] confirms that the generated grasp pairs     without relying on external region-proposals or object-centric
+satisfy fundamental stability requirements, while physics         pipelines.
+simulation-based evaluation [21] highlights the robustness of
+our approach across diverse objects and grasp configurations.
+                                                                  B. Diffusion Models for Grasp Generation
+Finally, real-world demonstrations show that our framework,
+trained entirely on synthetic data, transfers effectively to         Diffusion models, which are particularly suited for cap-
+real point clouds, producing physically realizable dual-arm       turing multimodal distributions, have emerged as a powerful
+grasps on previously unseen objects like cooking utensils,        alternative to previous classical as well as deep-learning
+buckets, drones etc as shown in Figure 1. To summarize the        based methods for grasp synthesis [7]–[9], [11], [22], [25].
+contributions:                                                    SE3Diff [13] introduced diffusion in the SE(3) space for
+                                                                  sampling diverse single-arm grasps, and [26] implemented
+ 1) We present DAGDiff, the first framework to the best           this idea for partial point clouds along with refinement
+    of our knowledge, for dual-arm grasp generation that          using collision spheres. CGDF [12] extended diffusion in
+    extends SE(3) diffusion with guidance signals, en-            SE(3) with improved feature representations for constrained
+    abling the synthesis of grasp pairs that are both force-      grasping on complex shapes. More recently, [14] combined
+    closure stable and collision-free on large, geometrically     diffusion with transformers to scale grasp generation to large
+    complex objects.                                              datasets with strong sim-to-real performance. Beyond single-
+ 2) Unlike prior methods that rely on region identifica-          arm settings, diffusion has also been explored for dexterous
+    tion using VLMs or geometric heuristics, our architec-        and multi-fingered hands, with recent works [15], [16], [27]
+    ture employs geometry-, stability-, and collision-aware       demonstrating its effectiveness for generating stable and
+    multi-head outputs that directly guide the diffusion          generalizable grasps in high-DOF gripper settings. Together,
+    process toward valid regions of the dual-arm grasp space      these approaches demonstrate the flexibility of diffusion for
+    (Figure 2).                                                   both simple and high-DOF grasp generation. However, they
+ 3) We show substantial improvements over prior methods           do not naturally extend to the dual-arm setting, where the
+    and adapted baselines through analytical metrics and          challenge is not only generating individually valid grasps but
+    large-scale simulations (Table I), and further validate       also ensuring their joint stability. In this work, we address
+    reliable zero-shot transfer on a heterogeneous real-world     this challenge by introducing guidance signals that steer the
+    dual-arm setup with real point clouds and previously          diffusion process toward grasp pairs that are both feasible
+    unseen objects (Figure 1).                                    and dual-arm stable.
+  (a)
+
+                                                                                                                                                    Output Heads
+                                                                       Convolutional Multi-Plane
+                                                                              Encoder
+
+
+                      VN Pointnet
+
+
+
+
+                                             project 3d points
+                                                                    Multi-Plane                          Bilinear
+                                                                     Features        UNet             Interpolation
+
+
+
+
+  1. Random Grasp Pair Initialization                            2. Force Closure Guided Diffusion               3. Collision Guided Refinement   4. Dual-arm Grasp Poses!
+
+ (b)
+
+
+
+
+Fig. 2: Overview of the proposed method: (a) Given an object point cloud P , our network encodes geometric features into dense feature maps. Next,
+randomly initialized dual-arm grasps H are used to transform a fixed query cloud into query points, followed by feature sampling through bilinear
+interpolation. Conditioned on the noise step t, these features are passed through Fθ , which predicts both the SDF of the query points and a feature vector.
+This vector is used by three output heads that predict energy (Eα ), force-closure probability (Cβfc ), and collision probability (Cγcol ), jointly guiding the
+diffusion process. (b) At inference, denoising proceeds from random initializations (t = 250) to refined grasps (t = 0). The energy head drives the
+generative dynamics, while the force-closure and collision heads bias the generation until stable, collision-free dual-arm grasps emerge.
+
+
+
+                                    III. M ETHODS                                                    where v[:6] and v[6:] refer to the first and last six components
+   Given an object point cloud P ∈ R          , our goal is to       n×3                             of the vector v ∈ R12 .
+generate M pairs of force closure stable and collision-free                                             In this section, we first discuss the formulation of a
+parallel-jaw grasp poses Hi = (Hi,1 , Hi,2 ) ∈ SE(3) ×                                               diffusion-based dual-arm grasp generation model (A), then
+SE(3), i ∈ [1, M ] on P . The feasibility of H is determined                                         formulate the classifier guidance modules for force-closure
+jointly by (i) whether each grasp maintains a stable, non-                                           and collision (B) and finally outline the architecture of the
+colliding contact with the object surface, and (ii) whether the                                      complete generation model (C).
+pair jointly satisfies the dual-arm force-closure constraints
+[17]. To address this, we formulate dual-arm grasp generation                                        A. Diffusion-based Dual-arm Grasp Generation
+as a diffusion process in SE(3) × SE(3). Starting from
+random pairs of initial poses, we iteratively refine grasp                                              We adapt the diffusion formulation of SE3Diff [13] to
+candidates toward physically valid configurations using the                                          the dual-arm setting. A dual-arm grasp pose H lies in
+score function learned by an energy-based model. In addi-                                            SE(3) × SE(3), where each element of the pair lies in a
+tion to it, we jointly train two classifier-guidance modules                                         Lie group that does not allow direct Euclidean operations.
+— a force-closure classifier and a collision classifier, that                                        To address this, we map H to a vector v ∈ R12 using
+provide gradient signals during inference. Together, these                                           Logmap2 , which allows the diffusion process to operate in
+components enable the model to generate low-energy, dual-                                            R12 , while Expmap2 is used to convert perturbed samples
+arm stable, and collision-free grasp pairs as shown in Figure                                        back to SE(3) × SE(3). The denoiser is then defined as a
+2.                                                                                                   vector field sα that predicts a vector d ∈ R12 given a dual-
+   To formalize diffusion in the SE(3) × SE(3) space, we                                             arm grasp pose H, the object point cloud P , and the noise
+introduce the following notation. The dual-arm logarithmic                                           step t ∈ [0, T ), where T is the total number of noise steps.
+map Logmap2 : SE(3) × SE(3) → R12 is defined as:                                                        Energy Based Formulation: In standard diffusion mod-
+                                                                                                     els, one option is to directly predict the added Gaussian noise
+    v = Logmap2 (H) := Logmap (H1 ) ⊕ Logmap (H2 )                                                   at each noise step. However, learning the score function [28]
+                                                                                                     has shown to yield more stable training and better likelihood
+where ⊕ is the vertical concatenation operator. Similarly,
+                                                                                                     modeling, since the score directly captures the structure of
+we define the dual-arm exponential map Expmap2 : R12 →
+                                                                                                     the noisy distribution. Formally, the score is defined as:
+SE(3) × SE(3) as:
+                                                                                                  s(H, P, t) = ∇H log pt (H|P ), where pt is the distribution
+ H = Expmap2 (v) := Expmap v[:6] , Expmap v[6:]                                                      of the noisy grasps at noise step t.
+   Hence, we create an energy-based model Eα , with                 parameters γ, which predicts the probability that a grasp
+learnable parameters α, to learn a scalar energy land-              pose H is in collision with the object point cloud P . During
+scape over dual-arm grasp poses and an input object                 inference, its gradient is used to refine generated candidates
+point cloud along with the current noise step. Formally,            by pushing them away from collisions with the object.
+Eα : SE(3) × SE(3) × Rn×3 × R → R. The denoising                       Both classifiers are trained with the standard binary cross-
+vector field is then obtained as the negative gradient of the       entropy loss:
+energy, given by,
+                                                                                     Lfc = BCE CβFC (H, P ), yfc
+                                                                                                                  
+                                                                                                                                (5)
+           sα (H, P, t) = −∇H Eα (H, P, t) ∈ R12             (1)                                    Col
+                                                                                                                    
+                                                                                    Lcol = BCE Cγ (H, P ), ycol                 (6)
+This formulation is equivalent to score-based diffusion, with       where yfc ∈ {0, 1} indicates whether the grasp pair satisfies
+the advantage that the energy function also provides a natural      force closure, and ycol ∈ {0, 1} × {0, 1} denotes which
+way to rank grasp candidates. Lower energy indicates grasp          grasp(s) in the pair collide with the object. The overall
+pairs that are physically grounded on the object rather than        training objective then combines the diffusion loss (Equation
+arbitrarily floating in free space.                                 4) with the classifier losses (Equation 5, 6) as:
+   Forward and Reverse diffusion: During training, the
+forward diffusion process perturbs the ground truth dual-arm                           L = Ldiff + Lfc + Lcol .                 (7)
+grasp poses by adding noise in R12 . The perturbed vector              At inference time, the gradients from these classifiers are
+is converted back to SE(3) × SE(3) using the Expmap2                combined with the base diffusion score, steering the sampling
+operation as:                                                       process toward low-energy regions that also satisfy stability
+                                                                    and collision constraints ensuring that the final grasp pairs
+            H̃t = Expmap2 (Logmap2 (H) + ϵt ) ,           (2)
+                                                                    are dual-arm stable as well as physically valid. The final
+                          
+where ϵt ∼ N 0, σt2 I12 and σt is the standard deviation            score is then defined as,
+at noise step t. This forward process progressively produces          s̃(H, P, t) = sα (H, P, t) + ∇H log CβFC (H, P )
+noisier versions of the grasp poses, which are used to train                        (
+the model to denoise. At inference, the denoising process                             0,                           if t < tc , (8)
+iteratively removes noise using a Langevin-style update.                          +                 Col
+                                                                                                              
+                                                                                      ∇H log 1 − Cγ (H, P ) , if t ≥ tc ,
+Given a noisy sample, Ht , the reverse step is defined as:
+                           2                                      where tc denotes a predefined threshold, after which collision
+                            η                                       guidance is activated to progressively refine the generated
+       Ht−1 = Expmap2 t sα (Ht , P, t) + ηt ϵ Ht , (3)
+                            2                                       grasps, as refinement is unnecessary while the grasps remain
+where ϵ ∼ N (0, I12 ) and ηt ≥ 0 is a step-dependent                in free space. The corresponding reverse update then follows
+coefficient controlling the update magnitude.                       the same formulation defined in Equation 3.
+   Loss function: The diffusion network is trained using            C. Model Architecture
+the regular denoising loss function as the L1 norm between
+                                                                       Our framework (Figure 2) extends diffusion-based grasp
+the normalized sampled noise σϵtt and predicted vector field
+                                                                    generation to the dual-arm setting by introducing a geometry-
+sα (Ht , P, t). Formally,
+                                                                    aware Vision Encoder and a set of specialized Output Heads
+                                           ϵt                       that jointly enforce feasibility, stability, and collision-free
+                Ldiff = sα (Ht , P, t) −                     (4)    interaction.
+                                           σt   1
+                                                                       Feature Encoding. Inspired from [12], the input point
+B. Classifier Guidance Modules                                      cloud P is encoded using a VN-PointNet [30] to extract
+   Naively training a diffusion model in the dual-arm setting       SO(3)-equivariant per-point features, which are further pro-
+leads to poor generalization, since there is no explicit con-       cessed through multi-plane projections and a UNet backbone
+straint enforcing the generation of stable dual-arm grasps.         [31]. Next, dual-arm grasp poses are transformed by a fixed
+To address this, we adopt classifier-guided diffusion [29],         query point cloud Pq ∈ R30×3 to get PH , which represents
+which steers the generative process toward desired regions          the local grasp region on the object point cloud. We then
+of the sample space by incorporating classifier log-likelihood      retrieve plane features at the projected locations of PH using
+gradients at each reverse step, thereby biasing the generation      bilinear interpolation. These features are then aggregated
+toward samples with specific properties.                            and passed through the feature encoder Fθ that conditions
+   We employ two classifier-guidance modules. The first is          on the diffusion step t and jointly predicts (i) a feature
+a force-closure classifier CβFC = p(y = 1|H, P ; β) with            vector representation and (ii) the SDF of the query points
+learnable parameters β, which predicts the probability that a       for geometric supervision.
+dual-arm grasp pair H on object point cloud P satisfies the            Multi-Head Output. The resulting feature vector is then
+force-closure stability criterion. During inference, its gradient   passed through three heads that play distinct yet tightly
+with respect to the grasp pose guides the diffusion process         coupled roles in the generation step:
+toward force-closure stable configurations. The second is a            1. Energy Head: It outputs a scalar energy Eα (H, P, t) ∈
+collision classifier CγCol = p(y = 1|H, P ; γ) with learnable       R, where lower energy corresponds to more physically valid
+           (a) VCGS                    (b) CGDF             (c) UniDiffGrasp              (d) RobobrainGrasp                     (e) Ours
+                                                                                                           Predicted Keypoints
+                                                                      {"top"}
+
+
+
+
+                                                              {"legs"}
+
+
+
+                                                             {"back"}
+
+
+
+
+                                                                   {"seat"}
+
+                                                                                                      Predicted Bounding Box
+
+
+
+
+Fig. 3: Qualitative comparison of dual-arm grasps. VCGS often fails due to poor grasp generation and its farthest-region heuristic. CGDF shares the latter
+limitation, for example, on the bucket, one gripper cannot reach the bottom corner. UniDiffGrasp relies on GPT-4V and VLPart for semantic segmentation,
+but when region labels are ambiguous (e.g., last two rows), it defaults to naive splits, yielding unstable grasps. RoboBrainGrasp predicts keypoints or
+bounding boxes, yet the keypoints are frequently misaligned (e.g., inside the stool) and the boxes too coarse for precise grasping. In contrast, our method
+directly generates stable, collision-free dual-arm grasps by reasoning over physical constraints, without heuristics or vague semantic cues. (Red circles
+indicate grasps that either collide or fail to contact the object. RoboBrainGrasp-KP and -BB are referred to jointly as RoboBrainGrasp.)
+
+
+
+grasps. It serves as the backbone of the diffusion process:                    ing inference, its gradients are activated after an initial
+during training, its gradients teach the model to denoise                      denoising stage, progressively refining candidate grasps by
+noisy samples toward low-energy configurations, and during                     pushing them away from collisions. While our network also
+inference, it provides the base generative dynamics.                           predicts SDFs, these are not used for collision refinement
+   2. Force-Closure (FC) Head: It predicts the probability                     since differentiable collision detection is non-trivial and SDF
+that a candidate grasp pair achieves force-closure. Impor-                     gradients do not guarantee effective grasp refinement.
+tantly, it is trained jointly with the Energy Head, ensuring                      Together, the three heads form a cooperative architecture:
+that the backbone generative process is directly coupled with                  the Energy Head drives diverse and physically valid gen-
+physically meaningful stability supervision. During infer-                     eration, the FC Head enforces joint grasp stability, and the
+ence, its gradients act as guidance signals that bias generation               Collision Head ensures geometric validity. Through this, our
+toward dual-arm stable regions of the pose space.                              framework overcomes the shortcomings of prior methods
+                                                                               [12], [18] that treat dual-arm grasping as a combination of
+   3. Collision Head: It predicts the probability of either                    independent single-arm grasp proposals.
+gripper intersecting the object point cloud. This head is
+trained after the Vision Encoder, Energy, and FC heads have                                              IV. E XPERIMENTS
+converged, allowing it to specialize in detecting fine-grained                   In this section, we describe the dataset, evaluation metrics
+collisions without disturbing the generative objectives. Dur-                  and the performance of our method compared with different
+                                                                       regions on the object and then applies the CGDF part-guided
+                       Realsense D455
+                                                                       strategy to form dual-arm pairs. To also study the effect
+                                                                       of different VLMs, we adapt this baseline by predicting
+                                                                       the regions through bounding-box and keypoint prediction
+                                                                       using RoboBrain 2.0 7B [35], a model trained on em-
+                                                                       bodied reasoning tasks. We call these adapted baselines
+                                                                       as RoboBrainGrasp-BB and RoboBrainGrasp-KP respec-
+                                                                       tively.
+                                                                          Affordance-based grasping. DualAfford [24] predicts
+                                                                       functional object regions for dual-arm interaction and gener-
+                                                                       ates the grasp pairs by sequentially conditioning the second
+                                                                       gripper’s pose on the first. We did not retrain this baseline
+                                                      AprilTag         on our evaluation dataset due to its complex and object
+                                                                       category-specific training pipeline. Instead, we evaluated our
+                                                                       framework in a zero-shot manner on the test category objects
+Fig. 4: Real-world experimental setup. Dual-arm system with an XArm7   used in DualAfford’s pickup task.
+and XArm6 Lite, calibrated using an AprilTag and observed by two Re-      Metrics. We evaluate the performance of the proposed
+alSense D455 cameras.                                                  method and baselines using Force Closure Evaluation (FCE),
+                                                                       Grasp Success Rate (GSR) and Grasp Collision Rate (GCR).
+                                                                       These metrics together capture analytical grasp stability,
+baselines. First, we uniformly sample 1000 points from each            physical robustness, and geometric feasibility.
+object mesh to construct the input point cloud used during                Force Closure Evaluation (FCE): Following the same
+inference. For each run, a batch of B dual-arm grasps                  formulation in DG16M [17], this analytical metric verifies
+{Hi ∈ SE(3) × SE(3)}B     i=1 are randomly initialized , and           whether a grasp achieves force closure by testing if the
+the diffusion process is applied for T = 250 denoising steps           applied contact forces can resist arbitrary external wrenches
+using the formulation defined in Section III. We use the               under friction and gripper force constraints. FCE provides a
+last 50 steps for collision refinement, since by this stage            theoretical guarantee of stability and is the primary analytic
+most grasps have converged to feasible regions, with only              measure of our grasp quality.
+a small subset intersecting slightly with the object surface.             Grasp Success Rate (GSR): This simulation-based metric
+The importance of this refinement stage is further supported           evaluates the physical robustness of generated grasps in Isaac
+by the ablation study in Section V. After denoising and                Gym [21]. Each grasp is executed by initializing floating
+refinement, the final set of generated dual-arm grasps are             grippers at the predicted grasp pose, closing the fingers, and
+evaluated using the metrics discussed later in this section.           then enabling gravity. A trial is marked as successful if the
+   Dataset: We train and evaluate our model and baselines              object is lifted to a defined height and remains stably grasped.
+on the DG16M dataset [17]. The dataset contains 4,143                  GSR captures whether grasps that satisfy analytic criteria
+objects, each consisting approximately 2,000 positive and              also translate to positive executions under dynamics.
+negative dual-arm grasps validated under improved force-                  Grasp Collision Rate (GCR): This metric measures the
+closure evaluation. For our experiments, we adopt a random             percentage of generated grasps whose final pose intersects
+split in which 400 objects are reserved for testing and                with the object geometry. A lower collision rate indicates
+the remaining objects are used for training. All reported              better geometric validity and effectiveness of the collision-
+quantitative results are evaluated on this unseen test split.          guidance mechanism.
+In addition, we construct a synthetic dataset of colliding
+and non-colliding dual-arm grasps by sampling grasp poses                              V. R ESULTS AND A BLATION
+and checking for collisions with the object. This is used                 Qualitative Results. Figure 3 illustrates qualitative com-
+exclusively to train the Collision Head.                               parisons across methods. For CGDF and VCGS (Figure 3
+   Baselines. To assess the performance of our framework,              (a), (b)), the farthest-region heuristic often selects physically
+we compare against three categories of baselines for dual-             incompatible grasp regions, such as on the bucket where
+arm grasping: (i) Farthest-region grasping, (ii) VLM-region            one gripper is forced to an unstable corner. Even when
+based grasping, and (iii) Affordance-based grasping.                   the chosen regions happen to be graspable, like in the case
+   Farthest-region grasping. CGDF [12] applies a part-                 of the chair and stool, the resulting configurations require
+guided strategy to generate grasps in the two farthest regions         excessive or unbalanced contact forces. For the VLM-based
+of the point cloud and combines them into dual-arm pairs.              baselines, as seen in the stool and ironing-table, RoboBrain-
+Additionally, VCGS [32] uses a variational grasp generation            based methods (Figure 3(d)) predict coarse bounding boxes
+model to generate single-arm grasps in constrained regions             and keypoints that either lie in free space or fail to align
+and we use it in the same setup as used in [12] for evaluation.        with usable regions. Similarly, UniDiffGrasp (Figure 3(c))
+   VLM-based region grasping. UniDiffGrasp [18] uses                   often defaults to arbitrary splits (e.g., the bucket), which
+GPT-4V [33] and VL-Part [34] to predict two graspable                  result in unstable grasps. In contrast, DAGDiff (Figure 3(e))
+ Method                               FCE(%)↑ GSR(%)↑ GCR(%)↓                   Variant                 FCE(%)↑ GSR(%)↑ GCR(%)↓
+ DAGDiff (ours)                           60.14             72.50   15.10       DAGDiff (ours)             60.14           72.50            15.10
+ CGDF [12]                                35.14             56.25   30.55       w/o FC Head                24.94           30.06            16.85
+ VCGS [32]                                16.85             23.36   74.73       w/o Collision Head         50.01           55.67            23.50
+ UniDiffGrasp [18]                        10.10             31.68   59.90       Post-hoc FC Head           32.37           46.42            18.36
+ RoboBrainGrasp-KP [35]                    9.80             27.85   66.30
+ RoboBrainGrasp-BB [35]                    7.12             27.81   70.26   TABLE II: Ablation study with three variants: without force-closure head,
+                                                                            without collision head, and with post-hoc FC Head. Metrics reported are
+ Ours-DA†                                 56.45             68.80   18.59   FCE, GSR, and GCR.
+ Dual-Afford†† [24]                         –               54.33     –
+ †
+                                                                               Object      Tray      Bucket        Saucepan        Frypan      Drone
+     Evaluated on Dual-Afford objects in a zero-shot setting.
+ ††
+      Values reported directly from the DualAfford paper.                      Success     6/10       8/10          7/10           6/10        5/10
+
+TABLE I: Comparison of dual-arm grasp generation methods. Higher is         TABLE III: Real-world dual-arm grasp execution results. Each entry shows
+better for FCE and GSR; lower is better for GCR.                            the number of successful grasps over total attempted grasps for the corre-
+                                                                            sponding object.
+
+
+consistently produces dual-arm grasps that are both stable                  to discriminate between stable and unstable dual-arm grasp
+and collision-free, without relying on heuristics or semantic               pairs, its gradients provide precise and meaningful guidance
+labels and performs twice as good compared to previous                      during generation. This highlights the necessity of explicit
+methods in all three metrics. Our classifier-guided diffusion               force-closure guidance for producing stable dual-arm grasps.
+discovers physically consistent grasp regions directly, en-                    (B) Generation without Collision Head: Next, we remove
+abling reliable dual-arm grasp generation across diverse and                the Collision Head and evaluate the grasps without collision
+complex object geometries.                                                  refinement, and notice that the collision rate increases from
+   Quantitative Results. Table I summarizes the perfor-                     15.10% to 23.50%. This causes the grasps to make incorrect
+mance of DAGDiff compared to other baselines. Farthest-                     contact with the object surface and this affects FCE and GSR
+region heuristics (CGDF, VCGS) perform poorly in FCE and                    negatively too. The Collision Head provides explicit signals
+GSR because they decouple grasp selection from stability.                   to avoid collisions, which the other heads cannot enforce.
+VCGS further suffers from its reliance on a global shape                       (C) Post-hoc FC Head training: To test if the Force-
+representation, which explains its very high GCR. VLM-                      Closure (FC) head could be added post-hoc, we first trained
+based methods (UniDiffGrasp, RoboBrainGrasp) also show                      the vision encoder and Energy head, then froze them and
+poor performance in all metrics, as their semantically pre-                 trained the FC head separately. This makes FCE and GSR
+dicted regions are frequently coarse or misplaced due to                    drop substantially, as the encoder could not adapt to the
+limited 3D and physical reasoning which leads to grasps                     classification objective, leaving the FC head with weak
+generated in the unsuitable object regions. Finally, compared               features and poor guidance. This shows that the FC head
+to DualAfford [24], which reports results from category-                    is not a plug-and-play module but must be jointly trained
+specific models, our single unified model achieves higher                   with the encoder to learn stability-aware representations that
+GSR in a zero-shot setting (under the same evaluation proto-                effectively guide grasp generation.
+col), indicating stronger generalization to unseen categories.
+Overall, by coupling diffusion with explicit stability and                                   VI. R EAL L IFE E XPERIMENTS
+collision guidance, DAGDiff overcomes the core limitations                     We validated our framework on a heterogeneous dual-arm
+of heuristic, semantic, and affordance-based baselines, pro-                setup (Figure 4) with an XArm7 and an XArm6 Lite, using
+ducing grasps that are jointly stable and generalizable. As                 two Intel RealSense D455 cameras for point cloud fusion
+shown in Table I, it achieves 60.1% FCE, 72.5% GSR, and                     via ICP. The fused point cloud P was passed to our trained
+15.1% GCR, roughly twice the stability and success of the                   model to generate dual-arm grasps, pruned to retain only
+baselines, while reducing collisions by more than half.                     kinematically reachable ones. In 10 real-world trials (Table
+   Ablations. The key design choice in our framework is the                 III), most executions were successful, while failures were
+use of classifier gradients to guide grasp generation, ensuring             mainly from the loss of detail in point cloud reconstruction,
+that the final dual-arm grasps are physically valid and stable.             which led to incorrect generation of grasps. These results
+To assess the necessity of this design, we conduct ablation                 show that our method achieves zero-shot transfer to real
+studies to study its contribution, as shown in Table II.                    sensor data, handling previously unseen objects such as
+   (A) Generation without the Force-Closure Head: In this                   drones and kitchen utensils like saucepans and trays.
+variant, we remove the Force-Closure head and rely solely on
+the Energy head’s denoising objective for grasp generation.                                         VII. C ONCLUSION
+This leads to a significant drop in both FCE and GSR,                          In this work, we present DAGDiff, a novel diffusion-based
+indicating that the Energy head alone cannot reliably capture               framework for generating stable and collision-free dual-arm
+dual-arm stability. Because the FC head is explicitly trained               grasps directly in the SE(3) × SE(3) space. By guiding
+the generative process with force-closure and collision-                         [16] Y. Zhong, Q. Jiang, J. Yu, and Y. Ma, “Dexgrasp anything: Towards
+aware signals, our method outperforms heuristic or region                             universal robotic dexterous grasping with physics awareness,” in Pro-
+                                                                                      ceedings of the Computer Vision and Pattern Recognition Conference,
+detection-based pipelines and demonstrates reliable zero-shot                         2025, pp. 22 584–22 594.
+transfer to previously unseen objects in real-world trials.                      [17] M. F. Karim, M. S. Hashmi, S. Bollimuntha, M. R. Tapeti, G. Singh,
+While effective, the framework currently assumes complete,                            N. Govindan, and K. M. Krishna, “Dg16m: A large-scale dataset
+                                                                                      for dual-arm grasping with force-optimized grasps,” arXiv preprint
+segmented point clouds and does not account for closed                                arXiv:2503.08358, 2025.
+chain kinematics. Moreover, its inference speed is limited                       [18] X. Guo, H. Hu, C. Song, J. Chen, Z. Zhao, Y. Fu, B. Guan,
+by the iterative nature of diffusion. As future work, we                              and Z. Liu, “Unidiffgrasp: A unified framework integrating vlm
+                                                                                      reasoning and vlm-guided part diffusion for open-vocabulary
+aim to address these limitations by extending the approach                            constrained grasping with dual arms,” 2025. [Online]. Available:
+to partial observations, and conducting comprehensive real-                           https://arxiv.org/abs/2505.06832
+world evaluations, paving the way toward more scalable and                       [19] W. Chow, J. Mao, B. Li, D. Seita, V. Guizilini, and Y. Wang,
+                                                                                      “Physbench: Benchmarking and enhancing vision-language models
+practical dual-arm manipulation.                                                      for physical world understanding,” 2025. [Online]. Available:
+                                                                                      https://arxiv.org/abs/2501.16411
+                              R EFERENCES                                        [20] H. Sun, Q. Gao, H. Lyu, D. Luo, Y. Li, and H. Deng, “Probing
+                                                                                      mechanical reasoning in large vision language models,” arXiv preprint
+ [1] C. Smith, Y. Karayiannidis, L. Nalpantidis, X. Gratal, P. Qi,                    arXiv:2410.00318, 2024.
+     D. V. Dimarogonas, and D. Kragic, “Dual arm manipulation—a                  [21] V. Makoviychuk, L. Wawrzyniak, Y. Guo, M. Lu, K. Storey, M. Mack-
+     survey,” Robotics and Autonomous Systems, vol. 60, no. 10, pp.                   lin, D. Hoeller, N. Rudin, A. Allshire, A. Handa et al., “Isaac gym:
+     1340–1353, 2012. [Online]. Available: https://www.sciencedirect.com/             High performance gpu-based physics simulation for robot learning,”
+     science/article/pii/S092188901200108X                                            arXiv preprint arXiv:2108.10470, 2021.
+ [2] O. Kroemer, S. Niekum, and G. Konidaris, “A review of robot learning        [22] R. M. Murray, S. S. Sastry, and L. Zexiang, A Mathematical Intro-
+     for manipulation: Challenges, representations, and algorithms,” 2020.            duction to Robotic Manipulation, 1st ed. USA: CRC Press, Inc.,
+     [Online]. Available: https://arxiv.org/abs/1907.03146                            1994.
+ [3] A. Billard and D. Kragic, “Trends and challenges in robot                   [23] G. Zhai, Y. Zheng, Z. Xu, X. Kong, Y. Liu, B. Busam, Y. Ren,
+     manipulation,” Science, vol. 364, no. 6446, p. eaat8414, 2019.                   N. Navab, and Z. Zhang, “Da2 dataset: Toward dexterity-aware dual-
+     [Online]. Available: https://www.science.org/doi/abs/10.1126/science.            arm grasping,” IEEE Robotics and Automation Letters, vol. 7, no. 4,
+     aat8414                                                                          p. 8941–8948, 2022.
+ [4] H. Zhang, J. Tang, S. Sun, and X. Lan, “Robotic grasping                    [24] Y. Zhao, R. Wu, Z. Chen, Y. Zhang, Q. Fan, K. Mo, and H. Dong,
+     from classical to modern: A survey,” 2022. [Online]. Available:                  “Dualafford: Learning collaborative visual affordance for dual-gripper
+     https://arxiv.org/abs/2202.03631                                                 manipulation,” in International Conference on Learning Representa-
+ [5] Y. Wang and H. Kasaei, “Learning dual-arm coordination for grasping              tions, 2023.
+     large flat objects,” in 2025 IEEE International Conference on Robotics      [25] A. Miller and P. Allen, “Graspit! a versatile simulator for robotic
+     and Automation (ICRA), 2025, pp. 7997–8003.                                      grasping,” IEEE Robotics and Automation Magazine, vol. 11, no. 4,
+ [6] J. Mahler, J. Liang, S. Niyaz, M. Laskey, R. Doan, X. Liu, J. A. Ojea,           pp. 110–122, 2004.
+     and K. Goldberg, “Dex-net 2.0: Deep learning to plan robust grasps          [26] J. Carvalho, A. T. Le, P. Jahr, Q. Sun, J. Urain, D. Koert, and
+     with synthetic point clouds and analytic grasp metrics,” 2017.                   J. Peters, “Grasp diffusion network: Learning grasp generators from
+ [7] H. Cheng, Y. Wang, and M. Q.-H. Meng, “Grasp pose detection from                 partial point clouds with diffusion models in so (3) xr3,” arXiv preprint
+     a single rgb image,” in 2021 IEEE/RSJ International Conference on                arXiv:2412.08398, 2024.
+     Intelligent Robots and Systems (IROS), 2021, pp. 4686–4691.                 [27] Z. Zhang, L. Zhou, C. Liu, Z. Liu, C. Yuan, S. Guo, R. Zhao,
+ [8] M. Sundermeyer, A. Mousavian, R. Triebel, and D. Fox, “Contact-                  M. H. A. Jr., and F. E. Tay, “Dexgrasp-diffusion: Diffusion-based
+     graspnet: Efficient 6-dof grasp generation in cluttered scenes,” in 2021         unified functional grasp synthesis method for multi-dexterous robotic
+     IEEE International Conference on Robotics and Automation (ICRA),                 hands,” 2024. [Online]. Available: https://arxiv.org/abs/2407.09899
+     2021, pp. 13 438–13 444.                                                    [28] Y. Song, J. Sohl-Dickstein, D. P. Kingma, A. Kumar, S. Ermon,
+ [9] H.-S. Fang, C. Wang, H. Fang, M. Gou, J. Liu, H. Yan, W. Liu, Y. Xie,            and B. Poole, “Score-based generative modeling through stochastic
+     and C. Lu, “Anygrasp: Robust and efficient grasp perception in spatial           differential equations,” arXiv preprint arXiv:2011.13456, 2020.
+     and temporal domains,” IEEE Transactions on Robotics, vol. 39, no. 5,       [29] P. Dhariwal and A. Nichol, “Diffusion models beat gans on image
+     pp. 3929–3945, 2023.                                                             synthesis,” 2021. [Online]. Available: https://arxiv.org/abs/2105.05233
+[10] A. D. Vuong, M. N. Vu, H. Le, B. Huang, H. T. T. Binh, T. Vo,               [30] C. Deng, O. Litany, Y. Duan, A. Poulenard, A. Tagliasacchi, and L. J.
+     A. Kugi, and A. Nguyen, “Grasp-anything: Large-scale grasp dataset               Guibas, “Vector neurons: A general framework for so (3)-equivariant
+     from foundation models,” in 2024 IEEE International Conference on                networks,” in Proceedings of the IEEE/CVF International Conference
+     Robotics and Automation (ICRA). IEEE, 2024, pp. 14 030–14 037.                   on Computer Vision, 2021, pp. 12 200–12 209.
+[11] A. Mousavian, C. Eppner, and D. Fox, “6-dof graspnet: Variational           [31] O. Ronneberger, P. Fischer, and T. Brox, “U-net: Convolutional
+     grasp generation for object manipulation,” in Proceedings of the                 networks for biomedical image segmentation,” in International Confer-
+     IEEE/CVF international conference on computer vision, 2019, pp.                  ence on Medical image computing and computer-assisted intervention.
+     2901–2910.                                                                       Springer, 2015, pp. 234–241.
+[12] G. Singh, S. Kalwar, M. F. Karim, B. Sen, N. Govindan, S. Sridhar,          [32] J. Lundell, F. Verdoja, T. N. Le, A. Mousavian, D. Fox, and V. Kyrki,
+     and K. M. Krishna, “Constrained 6-dof grasp generation on complex                “Constrained generative sampling of 6-dof grasps,” in 2023 IEEE/RSJ
+     shapes for improved dual-arm manipulation,” in 2024 IEEE/RSJ Inter-              International Conference on Intelligent Robots and Systems (IROS).
+     national Conference on Intelligent Robots and Systems (IROS). IEEE,              IEEE, Oct. 2023, p. 2940–2946.
+     2024, pp. 7344–7350.                                                        [33] J. Achiam, S. Adler, S. Agarwal, L. Ahmad, I. Akkaya, F. L. Aleman,
+[13] J. Urain, N. Funk, J. Peters, and G. Chalvatzaki, “Se(3)-diffusionfields:        D. Almeida, J. Altenschmidt, S. Altman, S. Anadkat et al., “Gpt-4
+     Learning smooth cost functions for joint grasp and motion optimiza-              technical report,” arXiv preprint arXiv:2303.08774, 2023.
+     tion through diffusion,” in 2023 IEEE International Conference on           [34] P. Sun, S. Chen, C. Zhu, F. Xiao, P. Luo, S. Xie, and Z. Yan, “Going
+     Robotics and Automation (ICRA), 2023, pp. 5923–5930.                             denser with open-vocabulary part segmentation,” in Proceedings of
+[14] A. Murali, B. Sundaralingam, Y.-W. Chao, W. Yuan, J. Yamada,                     the IEEE/CVF International Conference on Computer Vision, 2023,
+     M. Carlson, F. Ramos, S. Birchfield, D. Fox, and C. Eppner,                      pp. 15 453–15 465.
+     “Graspgen: A diffusion-based framework for 6-dof grasping with              [35] B. R. Team, “Robobrain 2.0 technical report,” 2025. [Online].
+     on-generator training,” 2025. [Online]. Available: https://arxiv.org/            Available: https://arxiv.org/abs/2507.02029
+     abs/2507.13097
+[15] Z. Weng, H. Lu, D. Kragic, and J. Lundell, “Dexdiffuser: Generating
+     dexterous grasps with diffusion models,” IEEE Robotics and Automa-
+     tion Letters, 2024.
+

@@ -13,3 +13,19 @@ calib_data/
 
 # 第三方 RealSense 源码（本地 clone，不是本仓库子模块）
 two_arm/src/realsense-ros/
+
+# DAGDiff / 3D reconstruction generated data (do not commit)
+dag/checkpoint/
+dag/data/
+dag/temp/
+dag/ros_mapping_out/
+dag/hf_dataset/
+dag/.git/
+dag/**/__pycache__/
+
+# HGGD model weights / checkpoints (too large for GitHub)
+HGGD/*.pt
+HGGD/weights/
+
+# large local captures
+*.bag
