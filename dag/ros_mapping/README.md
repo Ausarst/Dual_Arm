@@ -45,10 +45,12 @@ ros_mapping_out/
 - 先整帧 VO/ICP，最后再分割；
 - `ObjectSegmenter` 是 YOLO/SAM2 的接口占位，需要自行接入；
 - 参数是起始值，未实测；
-- `offline.sample_hz` 是候选帧频率，建议不低于 `2 * mapping.vo_hz`；
+- `offline.sample_hz` 是候选帧频率，建议等于 `2 * mapping.vo_hz`；
 - 大 bag 不建议直接 `--bag`，用 `rosbag play`；
 - `TSDF.extract_point_cloud()` 很贵，当前每 `model_refresh_n` 个融合帧刷新一次；
 - `mapping.vo_hz` 控制 VO/ICP 尝试频率，`mapping.tsdf_hz` 控制 TSDF 融合频率；
+- `depth_filter` 启用空间范围过滤和中值滤波；时域滤波暂未启用；
+- `--bag` 会使用离线 2f 候选帧缓冲：目标失败时尝试前后 t/2，单边成功则继续，双边失败则 tracking lost；
 - 成功 VO 帧不一定都融合：还要满足 `tsdf_hz` 时间间隔，以及平移超过 `integrate_trans` 或旋转超过 `integrate_rot_deg`；
 - `vo.min_keypoints`、`vo.min_depth_ratio` 在 ORB 提取后、2D 描述子匹配前做门控；
 - `vo.min_blur` 默认 0，表示先只记录 blur 分数；确认场景阈值后再打开；

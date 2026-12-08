@@ -33,6 +33,8 @@ from sensor_msgs import point_cloud2
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Header
 
+from frame_buffer import FrameBuffer
+from depth_filter import DepthFilter, DepthFilterConfig
 from frame_to_model_icp import FrameToModelICP, ICPConfig
 from frame_types import Frame
 from object_extract import ObjectSegmenter, crop_model_by_mask
@@ -80,6 +82,8 @@ class RGBDMappingNode:
         self.icp = FrameToModelICP(ICPConfig(**cfg.get("icp", {})))
         self.tsdf = TSDFMap(TSDFConfig(**cfg.get("tsdf", {})))
         self.segmenter = ObjectSegmenter()
+        self.depth_filter = DepthFilter(
+            DepthFilterConfig(**cfg.get("depth_filter", {})))
 
         self.prev_frame = None
         self.T_w_prev = np.eye(4)
@@ -185,7 +189,21 @@ class RGBDMappingNode:
         msg = point_cloud2.create_cloud(header, fields, data)
         self.cloud_pub.publish(msg)
 
+    def _filter_frame(self, frame: Frame) -> Frame:
+        return Frame(
+            rgb=frame.rgb,
+            depth=self.depth_filter.apply(frame.depth),
+            K=frame.K,
+            stamp=frame.stamp,
+            frame_id=frame.frame_id,
+        )
+
     def process(self, frame: Frame):
+        """实时流入口。"""
+        return self._process_frame(frame, force=False)
+
+    def _process_frame(self, frame: Frame, force: bool = False):
+        frame = self._filter_frame(frame)
         self.frame_id += 1
 
         if self.prev_frame is None:
@@ -203,15 +221,14 @@ class RGBDMappingNode:
             self.last_vo_success_stamp = frame.stamp
             self.last_tsdf_stamp = frame.stamp
             rospy.loginfo("first frame integrated")
-            return
+            return True
 
-        # 正常按 vo_hz 尝试；上一次失败后允许下一个候选帧立即重试，
-        # 用来利用 t/2 窗口里的备选帧，而不是直接跳到下一个完整周期。
-        if self.last_vo_attempt_stamp is not None:
+        # 实时流按 vo_hz 尝试；离线候选选择时 force=True，跳过这个调度。
+        if not force and self.last_vo_attempt_stamp is not None:
             since_attempt = frame.stamp - self.last_vo_attempt_stamp
             vo_due = since_attempt >= self.vo_period - 1e-6
             if not vo_due and not self.last_vo_failed:
-                return
+                return False
 
         self.last_vo_attempt_stamp = frame.stamp
         vo = self.vo.estimate(self.prev_frame, frame)
@@ -221,7 +238,7 @@ class RGBDMappingNode:
                 "VO failed: %s (kp_prev=%d kp_cur=%d raw=%d matches=%d inliers=%d)",
                 vo.message, vo.num_kp_prev, vo.num_kp_cur,
                 vo.num_raw_matches, vo.num_matches, vo.num_inliers)
-            return
+            return False
 
         self.last_vo_failed = False
         self.last_vo_success_stamp = frame.stamp
@@ -240,7 +257,7 @@ class RGBDMappingNode:
                 "reject VO pose: inlier_ratio=%.2f "
                 "linear_speed=%.2f m/s angular_speed=%.1f deg/s",
                 vo.inlier_ratio, linear_speed, angular_speed)
-            return
+            return False
 
         model_pcd = self._get_model_pcd()
         current_points = frame_to_camera_points(
@@ -261,7 +278,7 @@ class RGBDMappingNode:
         if self.max_icp_rmse > 0.0 and icp_rmse > self.max_icp_rmse:
             rospy.logwarn("reject ICP pose: rmse=%.4f > %.4f",
                           icp_rmse, self.max_icp_rmse)
-            return
+            return False
 
         tsdf_due = (self.last_tsdf_stamp is None or
                     frame.stamp - self.last_tsdf_stamp >= self.tsdf_period - 1e-6)
@@ -294,6 +311,58 @@ class RGBDMappingNode:
         keyframe_cfg = self.cfg.get("keyframe", {})
         if self.frame_id % int(keyframe_cfg.get("every_n", 10)) == 0:
             self._publish_cloud()
+        return True
+
+    def process_offline(self, frames):
+        """离线 bag：2f 候选帧 + 目标失败时前后回退。"""
+        if not frames:
+            rospy.logwarn("offline: no frames")
+            return
+        buffer = FrameBuffer(frames, max_window_sec=1.0)
+        first = buffer.frames[0]
+        if not self._process_frame(first, force=True):
+            rospy.logwarn("offline: first frame failed")
+            return
+
+        anchor_stamp = self.last_vo_success_stamp
+        target_time = anchor_stamp + self.vo_period
+        last_stamp = buffer.last_stamp()
+        half = 0.5 * self.vo_period
+
+        while target_time <= last_stamp + 1e-6:
+            buffer.prune(target_time - 0.5)
+            target = buffer.nearest(
+                target_time, lo=anchor_stamp + 1e-6,
+                hi=target_time + half, max_dt=half)
+            ok = (target is not None and
+                  self._process_frame(target, force=True))
+            if ok:
+                anchor_stamp = self.last_vo_success_stamp
+                target_time += self.vo_period
+                continue
+
+            # 目标失败：先试前半周期，再试后半周期。
+            before = buffer.nearest(
+                target_time - half, lo=anchor_stamp + 1e-6,
+                hi=target_time - 1e-6, max_dt=half)
+            ok_before = (before is not None and
+                         self._process_frame(before, force=True))
+
+            # after 的 lo 用当前锚点；如果 before 成功，就是 before 的时间。
+            after = buffer.nearest(
+                target_time + half, lo=self.last_vo_success_stamp + 1e-6,
+                hi=target_time + self.vo_period, max_dt=half)
+            ok_after = (after is not None and
+                        self._process_frame(after, force=True))
+
+            if not ok_before and not ok_after:
+                rospy.logwarn(
+                    "offline: target %.3f lost, both fallbacks failed",
+                    target_time)
+                break
+
+            anchor_stamp = self.last_vo_success_stamp
+            target_time += self.vo_period
 
     def finish(self, out_dir: str):
         os.makedirs(out_dir, exist_ok=True)
@@ -364,6 +433,13 @@ def main():
 
     node = RGBDMappingNode(cfg)
     rate = rospy.Rate(30.0)
+
+    if args.bag:
+        node.process_offline(source.frames)
+        node.finish(args.out)
+        rospy.loginfo("finished offline, output: %s",
+                      os.path.abspath(args.out))
+        return
 
     mapping_cfg = cfg.get("mapping", {})
     idle_timeout = (args.idle_timeout if args.idle_timeout is not None

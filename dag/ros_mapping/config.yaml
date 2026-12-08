@@ -54,3 +54,9 @@ pose_gate:
 offline:
   # 候选帧采样频率；建议 >= 2 * mapping.vo_hz，才有 t/2 备选帧
   sample_hz: 20.0
+
+depth_filter:
+  enable: true
+  median_ksize: 3    # 空间中值；奇数
+  min_depth: 0.2
+  max_depth: 3.0
