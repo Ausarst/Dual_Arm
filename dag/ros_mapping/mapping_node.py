@@ -104,6 +104,16 @@ class RGBDMappingNode:
             mapping_cfg.get("integrate_rot_deg", 5.0))
         self.last_integrated_T = None
 
+        # 两个独立节奏：VO 跟踪频率和 TSDF 融合频率。
+        self.vo_hz = float(mapping_cfg.get("vo_hz", 10.0))
+        self.tsdf_hz = float(mapping_cfg.get("tsdf_hz", 1.0))
+        self.vo_period = 1.0 / max(self.vo_hz, 1e-3)
+        self.tsdf_period = 1.0 / max(self.tsdf_hz, 1e-3)
+        self.last_vo_attempt_stamp = None
+        self.last_vo_success_stamp = None
+        self.last_tsdf_stamp = None
+        self.last_vo_failed = False
+
         # 位姿门控：拒绝明显跳变或低置信度帧。
         gate = cfg.get("pose_gate", {})
         self.max_linear_speed = float(
@@ -189,16 +199,32 @@ class RGBDMappingNode:
             self._publish_odom(self.T_w_prev, frame.stamp)
             self.model_dirty = True
             self.last_integrated_T = self.first_T_w_c.copy()
+            self.last_vo_attempt_stamp = frame.stamp
+            self.last_vo_success_stamp = frame.stamp
+            self.last_tsdf_stamp = frame.stamp
             rospy.loginfo("first frame integrated")
             return
 
+        # 正常按 vo_hz 尝试；上一次失败后允许下一个候选帧立即重试，
+        # 用来利用 t/2 窗口里的备选帧，而不是直接跳到下一个完整周期。
+        if self.last_vo_attempt_stamp is not None:
+            since_attempt = frame.stamp - self.last_vo_attempt_stamp
+            vo_due = since_attempt >= self.vo_period - 1e-6
+            if not vo_due and not self.last_vo_failed:
+                return
+
+        self.last_vo_attempt_stamp = frame.stamp
         vo = self.vo.estimate(self.prev_frame, frame)
         if not vo.ok:
+            self.last_vo_failed = True
             rospy.logwarn(
                 "VO failed: %s (kp_prev=%d kp_cur=%d raw=%d matches=%d inliers=%d)",
                 vo.message, vo.num_kp_prev, vo.num_kp_cur,
                 vo.num_raw_matches, vo.num_matches, vo.num_inliers)
             return
+
+        self.last_vo_failed = False
+        self.last_vo_success_stamp = frame.stamp
 
         # T_prev_to_cur: prev -> cur; 当前帧世界位姿 = T_w_prev @ inv(...)
         T_w_cur_vo = self.T_w_prev @ np.linalg.inv(vo.T_prev_to_cur)
@@ -237,6 +263,8 @@ class RGBDMappingNode:
                           icp_rmse, self.max_icp_rmse)
             return
 
+        tsdf_due = (self.last_tsdf_stamp is None or
+                    frame.stamp - self.last_tsdf_stamp >= self.tsdf_period - 1e-6)
         should_integrate = self.last_integrated_T is None
         if not should_integrate:
             T_rel = np.linalg.inv(self.last_integrated_T) @ T_w_cur_icp
@@ -244,6 +272,7 @@ class RGBDMappingNode:
             rot = rotation_angle_deg(T_rel[:3, :3])
             should_integrate = (trans >= self.integrate_trans or
                                 rot >= self.integrate_rot_deg)
+        should_integrate = should_integrate and tsdf_due
 
         self.prev_frame = frame
         self.T_w_prev = T_w_cur_icp
@@ -254,12 +283,13 @@ class RGBDMappingNode:
             self.tsdf.integrate(frame.rgb, frame.depth, frame.K,
                                 T_w_cur_icp)
             self.last_integrated_T = T_w_cur_icp.copy()
+            self.last_tsdf_stamp = frame.stamp
             self.frames_since_model += 1
             if self.frames_since_model >= self.model_refresh_n:
                 self.model_dirty = True
             rospy.loginfo("TSDF keyframe integrated")
         else:
-            rospy.loginfo("skip TSDF: motion below keyframe threshold")
+            rospy.loginfo("skip TSDF: motion/time below keyframe threshold")
 
         keyframe_cfg = self.cfg.get("keyframe", {})
         if self.frame_id % int(keyframe_cfg.get("every_n", 10)) == 0:

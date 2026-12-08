@@ -37,6 +37,8 @@ keyframe:
 
 mapping:
   idle_timeout: 3.0       # 3 秒没有新帧自动结束；0 表示不自动结束
+  vo_hz: 10.0             # VO/ICP 目标频率
+  tsdf_hz: 1.0            # TSDF 融合目标频率
   point_stride: 4         # 当前帧点云降采样步长
   model_refresh_n: 5      # 每 5 帧重新提取一次 TSDF 模型
   model_voxel: 0.01       # 模型下采样体素，米
@@ -50,4 +52,5 @@ pose_gate:
   max_icp_rmse: 0.05         # 米；0 表示关闭
 
 offline:
-  sample_hz: 10.0   # 离线 bag 恒定采样；0 表示不采样
+  # 候选帧采样频率；建议 >= 2 * mapping.vo_hz，才有 t/2 备选帧
+  sample_hz: 20.0
