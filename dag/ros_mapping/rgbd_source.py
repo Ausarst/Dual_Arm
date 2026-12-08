@@ -80,18 +80,22 @@ class BagRGBDSource:
     """
 
     def __init__(self, bag_path: str, cfg: SourceConfig,
-                 sample_hz: float = 0.0):
+                 candidate_hz: float = 0.0,
+                 sample_hz: float = None):
         self.cfg = cfg
-        self.sample_hz = float(sample_hz)
+        # candidate_hz 是候选帧频率，不是 VO/TSDF 处理频率。
+        # 保留 sample_hz 关键字只是为了兼容旧调用。
+        self.candidate_hz = float(
+            candidate_hz if candidate_hz is not None else (sample_hz or 0.0))
         self.bridge = CvBridge()
         self.frames = []
         self._load(bag_path)
-        if self.sample_hz > 0:
+        if self.candidate_hz > 0:
             before = len(self.frames)
-            self.frames = self._uniform_sample(self.frames, self.sample_hz)
+            self.frames = self._uniform_sample(self.frames, self.candidate_hz)
             rospy.loginfo(
-                "uniform sampling: %.2f Hz, %d -> %d frames",
-                self.sample_hz, before, len(self.frames))
+                "candidate sampling: %.2f Hz, %d -> %d frames",
+                self.candidate_hz, before, len(self.frames))
 
     def _msg_to_frame(self, rgb_msg, depth_msg, info_msg) -> Frame:
         rgb = self.bridge.imgmsg_to_cv2(rgb_msg, "rgb8")

@@ -52,8 +52,8 @@ pose_gate:
   max_icp_rmse: 0.05         # 米；0 表示关闭
 
 offline:
-  # 候选帧采样频率；建议 >= 2 * mapping.vo_hz，才有 t/2 备选帧
-  sample_hz: 20.0
+  # 候选帧频率；0 表示自动使用 2 * mapping.vo_hz
+  candidate_hz: 0.0
 
 depth_filter:
   enable: true

@@ -405,8 +405,11 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True)
     p.add_argument("--bag", default="", help="离线 rosbag 路径；空表示实时话题")
+    p.add_argument("--candidate-hz", type=float, default=None,
+                   help="离线候选帧频率，Hz；默认 2 * mapping.vo_hz")
+    # 兼容旧命令，不建议继续使用
     p.add_argument("--sample-hz", type=float, default=None,
-                   help="离线 bag 恒定采样频率，Hz；0 表示不采样")
+                   help=argparse.SUPPRESS)
     p.add_argument("--out", default="ros_mapping_out")
     p.add_argument("--idle-timeout", type=float, default=None,
                    help="多少秒没有新帧就自动结束；0 表示不自动结束")
@@ -419,13 +422,21 @@ def main():
     rospy.init_node("rgbd_mapping_node", anonymous=True)
 
     source_cfg = SourceConfig(**cfg.get("camera", {}))
+    mapping_cfg = cfg.get("mapping", {})
+    vo_hz = float(mapping_cfg.get("vo_hz", 10.0))
     if args.bag:
         offline_cfg = cfg.get("offline", {})
-        sample_hz = (args.sample_hz if args.sample_hz is not None
-                     else float(offline_cfg.get("sample_hz", 0.0)))
-        source = BagRGBDSource(args.bag, source_cfg, sample_hz=sample_hz)
-        rospy.loginfo("loaded bag: %s frames=%d sample_hz=%.2f",
-                      args.bag, len(source.frames), sample_hz)
+        candidate_hz = (args.candidate_hz if args.candidate_hz is not None
+                        else args.sample_hz if args.sample_hz is not None
+                        else float(offline_cfg.get(
+                            "candidate_hz",
+                            offline_cfg.get("sample_hz", 0.0))))
+        if candidate_hz <= 0.0:
+            candidate_hz = 2.0 * vo_hz
+        source = BagRGBDSource(args.bag, source_cfg,
+                               candidate_hz=candidate_hz)
+        rospy.loginfo("loaded bag: %s frames=%d candidate_hz=%.2f",
+                      args.bag, len(source.frames), candidate_hz)
     else:
         source = TopicRGBDSource(source_cfg)
         rospy.loginfo("subscribe: %s + %s",
@@ -441,7 +452,6 @@ def main():
                       os.path.abspath(args.out))
         return
 
-    mapping_cfg = cfg.get("mapping", {})
     idle_timeout = (args.idle_timeout if args.idle_timeout is not None
                     else float(mapping_cfg.get("idle_timeout", 3.0)))
     last_frame_wall = time.time()

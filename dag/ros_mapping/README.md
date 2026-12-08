@@ -24,10 +24,10 @@ python3 ros_mapping/mapping_node.py --config ros_mapping/config.yaml
 python3 ros_mapping/mapping_node.py \
   --config ros_mapping/config.yaml \
   --bag /path/to/your.bag \
-  --sample-hz 10
+  --candidate-hz 20
 ```
 
-`--sample-hz` 只对 `--bag` 生效；默认从 `config.yaml` 的 `offline.sample_hz` 读取。
+`--candidate-hz` 只对 `--bag` 生效，默认是 `2 * mapping.vo_hz`。`--sample-hz` 仅保留为旧命令兼容别名。
 
 ## 输出
 
@@ -45,7 +45,7 @@ ros_mapping_out/
 - 先整帧 VO/ICP，最后再分割；
 - `ObjectSegmenter` 是 YOLO/SAM2 的接口占位，需要自行接入；
 - 参数是起始值，未实测；
-- `offline.sample_hz` 是候选帧频率，建议等于 `2 * mapping.vo_hz`；
+- `offline.candidate_hz` 是候选帧频率，默认等于 `2 * mapping.vo_hz`；它不是 VO/TSDF 处理频率；
 - 大 bag 不建议直接 `--bag`，用 `rosbag play`；
 - `TSDF.extract_point_cloud()` 很贵，当前每 `model_refresh_n` 个融合帧刷新一次；
 - `mapping.vo_hz` 控制 VO/ICP 尝试频率，`mapping.tsdf_hz` 控制 TSDF 融合频率；
