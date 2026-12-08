@@ -1,11 +1,12 @@
 # VIO prototype
 
-当前版本是 RGB-D + IMU 的 pose/velocity VIO：
+当前版本是 RGB-D + IMU 的 pose/velocity VIO + 离线 TSDF 融合：
 
 - RGB-D ORB 相对位姿；
 - IMU 预积分；
 - 关键帧位姿/速度批量优化；
-- 输出 TUM 轨迹。
+- 输出 TUM 轨迹；
+- 用 VIO 关键帧位姿融合 TSDF，输出 map.ply/map.obj。
 
 限制：
 
@@ -30,4 +31,12 @@ python3 -m ros_mapping.vio.run_bag \
 
 ```text
 ros_mapping_out/vio/vio_trajectory.txt
+ros_mapping_out/vio/map.ply
+ros_mapping_out/vio/map.obj
+```
+
+只输出轨迹、不融合 TSDF：
+
+```bash
+python3 -m ros_mapping.vio.run_bag ... --no-tsdf
 ```

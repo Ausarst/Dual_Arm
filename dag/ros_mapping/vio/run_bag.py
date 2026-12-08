@@ -20,6 +20,11 @@ except ImportError:
 from .estimator import VIOConfig, VIOEstimator
 from .imu_buffer import IMUBuffer, IMUSample
 
+try:
+    from ..tsdf_map import TSDFConfig, TSDFMap
+except ImportError:
+    from tsdf_map import TSDFConfig, TSDFMap
+
 
 def load_cfg(path):
     with open(path, "r", encoding="utf-8") as f:
@@ -124,6 +129,18 @@ def read_bag(path, cfg):
     return out, IMUBuffer(imu_samples), T_c_i
 
 
+def fuse_tsdf(frames, keyframes, cfg, out_dir):
+    """用 VIO 关键帧位姿把 RGB-D 融合成 TSDF，保存 map.ply/map.obj。"""
+    cfg_tsdf = cfg.get("tsdf", {})
+    tsdf = TSDFMap(TSDFConfig(**cfg_tsdf))
+    for kf in keyframes:
+        frame = min(frames, key=lambda f: abs(f.stamp - kf.stamp))
+        tsdf.integrate(frame.rgb, frame.depth, frame.K, kf.T_w_c)
+    tsdf.save(os.path.join(out_dir, "map.ply"),
+              os.path.join(out_dir, "map.obj"))
+    print("saved TSDF map:", os.path.join(out_dir, "map.ply"))
+
+
 def save_trajectory(path, keyframes):
     with open(path, "w", encoding="utf-8") as f:
         for kf in keyframes:
@@ -142,6 +159,8 @@ def main():
     p.add_argument("--bag", required=True)
     p.add_argument("--config", required=True)
     p.add_argument("--out", default="vio_out")
+    p.add_argument("--no-tsdf", action="store_true",
+                   help="只输出轨迹，不融合 TSDF")
     args = p.parse_args()
     cfg = load_cfg(args.config)
     vcfg = VIOConfig(**cfg.get("vio", {}))
@@ -156,6 +175,8 @@ def main():
     save_trajectory(os.path.join(args.out, "vio_trajectory.txt"), kfs)
     print("saved", os.path.join(args.out, "vio_trajectory.txt"),
           "keyframes", len(kfs))
+    if not args.no_tsdf and kfs:
+        fuse_tsdf(frames, kfs, cfg, args.out)
 
 
 if __name__ == "__main__":
