@@ -1,5 +1,10 @@
 """2D ORB 特征匹配 + 3D-3D RANSAC 的 VO 前端。
 
+当前版本是低成本改进版：
+- 缓存上一帧 ORB 特征，避免每帧重复提取；
+- 在匹配前做模糊/关键点/深度有效率门控；
+- 在匹配后记录 matches、inliers、inlier_ratio。
+
 注意：
 - 这一版不使用 PnP；匹配后两帧都反投影成 3D，再做 3D-3D。
 - 输入必须是对齐到彩色图的深度。
@@ -7,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -24,6 +30,9 @@ class VOConfig:
     match_ratio: float = 0.8
     min_matches: int = 20
     min_inliers: int = 8
+    min_keypoints: int = 100
+    min_depth_ratio: float = 0.05
+    min_blur: float = 0.0       # 0 表示不按绝对模糊分数拒绝
     min_depth: float = 0.2
     max_depth: float = 3.0
     ransac_threshold: float = 0.01
@@ -43,16 +52,48 @@ class VOFrontend:
         )
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
 
+        # 只缓存最近一帧，避免每帧重复提取 prev_frame 的 ORB。
+        self._cache_stamp: Optional[float] = None
+        self._cache_kp = None
+        self._cache_des = None
+        self._cache_gray: Optional[np.ndarray] = None
+
     def _gray(self, frame: Frame) -> np.ndarray:
         if frame.rgb.ndim == 2:
             return frame.rgb
         return cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2GRAY)
 
-    def extract(self, frame: Frame):
+    def _extract_cached(self, frame: Frame):
+        if self._cache_stamp is not None and self._cache_stamp == frame.stamp:
+            return self._cache_kp, self._cache_des, self._cache_gray
         gray = self._gray(frame)
-        return self.orb.detectAndCompute(gray, None)
+        kp, des = self.orb.detectAndCompute(gray, None)
+        self._cache_stamp = frame.stamp
+        self._cache_kp = kp
+        self._cache_des = des
+        self._cache_gray = gray
+        return kp, des, gray
 
-    def match(self, des_prev, des_cur):
+    def extract(self, frame: Frame):
+        """保留旧接口，便于单独调试特征。"""
+        kp, des, _ = self._extract_cached(frame)
+        return kp, des
+
+    @staticmethod
+    def _blur_score(gray: np.ndarray) -> float:
+        if gray is None or gray.size == 0:
+            return 0.0
+        return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+    def _depth_ratio(self, depth: np.ndarray) -> float:
+        if depth is None or depth.size == 0:
+            return 0.0
+        valid = ((depth > self.cfg.min_depth) &
+                 (depth < self.cfg.max_depth) &
+                 np.isfinite(depth))
+        return float(valid.mean())
+
+    def match(self, des_prev, des_cur) -> Tuple[list, int]:
         if des_prev is None or des_cur is None:
             return [], 0
         if len(des_prev) < 2 or len(des_cur) < 2:
@@ -103,20 +144,67 @@ class VOFrontend:
         return X_all, valid
 
     def estimate(self, prev: Frame, cur: Frame) -> VOResult:
-        kp_prev, des_prev = self.extract(prev)
-        kp_cur, des_cur = self.extract(cur)
+        kp_prev, des_prev, gray_prev = self._extract_cached(prev)
+        kp_cur, des_cur, gray_cur = self._extract_cached(cur)
+
+        n_kp_prev = len(kp_prev or [])
+        n_kp_cur = len(kp_cur or [])
+        blur_prev = self._blur_score(gray_prev)
+        blur_cur = self._blur_score(gray_cur)
+        depth_ratio_prev = self._depth_ratio(prev.depth)
+        depth_ratio_cur = self._depth_ratio(cur.depth)
+
         if des_prev is None or des_cur is None:
-            return VOResult(False, np.eye(4), np.zeros(0, bool),
-                            message="no descriptors")
+            return VOResult(
+                False, np.eye(4), np.zeros(0, bool),
+                num_kp_prev=n_kp_prev, num_kp_cur=n_kp_cur,
+                blur_prev=blur_prev, blur_cur=blur_cur,
+                depth_ratio_prev=depth_ratio_prev,
+                depth_ratio_cur=depth_ratio_cur,
+                message="no descriptors")
+
+        if (n_kp_prev < self.cfg.min_keypoints or
+                n_kp_cur < self.cfg.min_keypoints):
+            return VOResult(
+                False, np.eye(4), np.zeros(0, bool),
+                num_kp_prev=n_kp_prev, num_kp_cur=n_kp_cur,
+                blur_prev=blur_prev, blur_cur=blur_cur,
+                depth_ratio_prev=depth_ratio_prev,
+                depth_ratio_cur=depth_ratio_cur,
+                message="too few keypoints")
+
+        if (depth_ratio_prev < self.cfg.min_depth_ratio or
+                depth_ratio_cur < self.cfg.min_depth_ratio):
+            return VOResult(
+                False, np.eye(4), np.zeros(0, bool),
+                num_kp_prev=n_kp_prev, num_kp_cur=n_kp_cur,
+                blur_prev=blur_prev, blur_cur=blur_cur,
+                depth_ratio_prev=depth_ratio_prev,
+                depth_ratio_cur=depth_ratio_cur,
+                message="too few valid depth")
+
+        if (self.cfg.min_blur > 0.0 and
+                (blur_prev < self.cfg.min_blur or
+                 blur_cur < self.cfg.min_blur)):
+            return VOResult(
+                False, np.eye(4), np.zeros(0, bool),
+                num_kp_prev=n_kp_prev, num_kp_cur=n_kp_cur,
+                blur_prev=blur_prev, blur_cur=blur_cur,
+                depth_ratio_prev=depth_ratio_prev,
+                depth_ratio_cur=depth_ratio_cur,
+                message="blurry frame")
 
         matches, raw_matches = self.match(des_prev, des_cur)
         if len(matches) < self.cfg.min_matches:
-            return VOResult(False, np.eye(4), np.zeros(0, bool),
-                            num_matches=len(matches),
-                            num_kp_prev=len(kp_prev or []),
-                            num_kp_cur=len(kp_cur or []),
-                            num_raw_matches=raw_matches,
-                            message="too few matches")
+            return VOResult(
+                False, np.eye(4), np.zeros(0, bool),
+                num_matches=len(matches),
+                num_kp_prev=n_kp_prev, num_kp_cur=n_kp_cur,
+                num_raw_matches=raw_matches,
+                blur_prev=blur_prev, blur_cur=blur_cur,
+                depth_ratio_prev=depth_ratio_prev,
+                depth_ratio_cur=depth_ratio_cur,
+                message="too few matches")
 
         xy_prev = self._kp_xy(kp_prev)
         xy_cur = self._kp_xy(kp_cur)
@@ -129,12 +217,15 @@ class VOFrontend:
                  np.isfinite(X_prev).all(axis=1) &
                  np.isfinite(X_cur).all(axis=1))
         if int(valid.sum()) < self.cfg.min_matches:
-            return VOResult(False, np.eye(4), np.zeros(0, bool),
-                            num_matches=len(matches),
-                            num_kp_prev=len(kp_prev or []),
-                            num_kp_cur=len(kp_cur or []),
-                            num_raw_matches=raw_matches,
-                            message="too few valid depth")
+            return VOResult(
+                False, np.eye(4), np.zeros(0, bool),
+                num_matches=len(matches),
+                num_kp_prev=n_kp_prev, num_kp_cur=n_kp_cur,
+                num_raw_matches=raw_matches,
+                blur_prev=blur_prev, blur_cur=blur_cur,
+                depth_ratio_prev=depth_ratio_prev,
+                depth_ratio_cur=depth_ratio_cur,
+                message="too few valid 3D matches")
 
         X_prev = X_prev[valid]
         X_cur = X_cur[valid]
@@ -147,17 +238,26 @@ class VOFrontend:
         )
         T, inlier_mask = ransac_3d3d(X_prev, X_cur, cfg)
         n_in = int(inlier_mask.sum())
+        inlier_ratio = float(n_in) / max(len(matches), 1)
         if n_in < self.cfg.min_inliers:
-            return VOResult(False, T, inlier_mask,
-                            num_matches=len(matches), num_inliers=n_in,
-                            num_kp_prev=len(kp_prev or []),
-                            num_kp_cur=len(kp_cur or []),
-                            num_raw_matches=raw_matches,
-                            message="too few 3D inliers")
+            return VOResult(
+                False, T, inlier_mask,
+                num_matches=len(matches), num_inliers=n_in,
+                num_kp_prev=n_kp_prev, num_kp_cur=n_kp_cur,
+                num_raw_matches=raw_matches,
+                inlier_ratio=inlier_ratio,
+                blur_prev=blur_prev, blur_cur=blur_cur,
+                depth_ratio_prev=depth_ratio_prev,
+                depth_ratio_cur=depth_ratio_cur,
+                message="too few 3D inliers")
 
-        return VOResult(True, T, inlier_mask,
-                        num_matches=len(matches), num_inliers=n_in,
-                        num_kp_prev=len(kp_prev or []),
-                        num_kp_cur=len(kp_cur or []),
-                        num_raw_matches=raw_matches,
-                        message="ok")
+        return VOResult(
+            True, T, inlier_mask,
+            num_matches=len(matches), num_inliers=n_in,
+            num_kp_prev=n_kp_prev, num_kp_cur=n_kp_cur,
+            num_raw_matches=raw_matches,
+            inlier_ratio=inlier_ratio,
+            blur_prev=blur_prev, blur_cur=blur_cur,
+            depth_ratio_prev=depth_ratio_prev,
+            depth_ratio_cur=depth_ratio_cur,
+            message="ok")

@@ -13,6 +13,9 @@ vo:
   match_ratio: 0.8
   min_matches: 20
   min_inliers: 8
+  min_keypoints: 100
+  min_depth_ratio: 0.05
+  min_blur: 0.0          # 0 表示不按绝对模糊分数拒绝；按场景标定后再开
   min_depth: 0.2
   max_depth: 3.0
   ransac_threshold: 0.01
@@ -37,6 +40,14 @@ mapping:
   point_stride: 4         # 当前帧点云降采样步长
   model_refresh_n: 5      # 每 5 帧重新提取一次 TSDF 模型
   model_voxel: 0.01       # 模型下采样体素，米
+  integrate_trans: 0.03  # 关键帧平移阈值，米
+  integrate_rot_deg: 5.0 # 关键帧旋转阈值，度
+
+pose_gate:
+  max_linear_speed: 1.0      # m/s，超过则拒绝；按实际运动调整
+  max_angular_speed_deg: 180.0  # deg/s
+  min_inlier_ratio: 0.2
+  max_icp_rmse: 0.05         # 米；0 表示关闭
 
 offline:
   sample_hz: 10.0   # 离线 bag 恒定采样；0 表示不采样

@@ -40,6 +40,11 @@ class VOResult:
     num_kp_prev: int = 0
     num_kp_cur: int = 0
     num_raw_matches: int = 0
+    inlier_ratio: float = 0.0
+    blur_prev: float = 0.0
+    blur_cur: float = 0.0
+    depth_ratio_prev: float = 0.0
+    depth_ratio_cur: float = 0.0
     message: str = ""
 
 

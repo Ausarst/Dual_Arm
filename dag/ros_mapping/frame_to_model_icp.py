@@ -32,10 +32,11 @@ class FrameToModelICP:
 
         init_T_w_cur 是当前帧相机->世界，作为 ICP 初值；
         ICP 输出的是当前帧相机->世界的精配准位姿。
-        返回 (T_w_cur_icp, fitness)。
+        返回 (T_w_cur_icp, fitness, inlier_rmse)。
         """
         if model_pcd is None or len(model_pcd.points) < 100:
-            return np.array(init_T_w_cur, dtype=np.float64, copy=True), 0.0
+            return (np.array(init_T_w_cur, dtype=np.float64, copy=True),
+                    0.0, 0.0)
 
         cur = self.make_pcd(current_camera_points)
         cur.estimate_normals(
@@ -55,5 +56,7 @@ class FrameToModelICP:
                 max_iteration=self.cfg.max_iteration),
         )
         if reg.fitness < self.cfg.min_fitness:
-            return np.array(init_T_w_cur, dtype=np.float64, copy=True), float(reg.fitness)
-        return np.array(reg.transformation, dtype=np.float64, copy=True), float(reg.fitness)
+            return (np.array(init_T_w_cur, dtype=np.float64, copy=True),
+                    float(reg.fitness), float(reg.inlier_rmse))
+        return (np.array(reg.transformation, dtype=np.float64, copy=True),
+                float(reg.fitness), float(reg.inlier_rmse))

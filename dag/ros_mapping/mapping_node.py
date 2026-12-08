@@ -48,6 +48,13 @@ def load_yaml(path):
         return yaml.safe_load(f) or {}
 
 
+def rotation_angle_deg(R: np.ndarray) -> float:
+    """旋转矩阵对应的角度，单位度。"""
+    R = np.array(R, dtype=np.float64, copy=True)
+    return float(np.degrees(np.linalg.norm(
+        R.from_matrix(R).as_rotvec())))
+
+
 def frame_to_camera_points(frame: Frame, stride: int = 2) -> np.ndarray:
     """当前帧深度 -> 当前相机系点云。"""
     depth = np.asarray(frame.depth, dtype=np.float64)
@@ -89,6 +96,24 @@ class RGBDMappingNode:
         self.frames_since_model = 0
         self.model_pcd = None
         self.model_dirty = True
+
+        # 关键帧融合：不是每个成功帧都进 TSDF。
+        self.integrate_trans = float(
+            mapping_cfg.get("integrate_trans", 0.03))
+        self.integrate_rot_deg = float(
+            mapping_cfg.get("integrate_rot_deg", 5.0))
+        self.last_integrated_T = None
+
+        # 位姿门控：拒绝明显跳变或低置信度帧。
+        gate = cfg.get("pose_gate", {})
+        self.max_linear_speed = float(
+            gate.get("max_linear_speed", 1.0))
+        self.max_angular_speed_deg = float(
+            gate.get("max_angular_speed_deg", 180.0))
+        self.min_inlier_ratio = float(
+            gate.get("min_inlier_ratio", 0.2))
+        self.max_icp_rmse = float(
+            gate.get("max_icp_rmse", 0.05))
 
         self.odom_pub = rospy.Publisher(
             "/mapping/odom", PoseStamped, queue_size=10)
@@ -163,6 +188,7 @@ class RGBDMappingNode:
             self.trajectory.append((frame.stamp, self.T_w_prev.copy()))
             self._publish_odom(self.T_w_prev, frame.stamp)
             self.model_dirty = True
+            self.last_integrated_T = self.first_T_w_c.copy()
             rospy.loginfo("first frame integrated")
             return
 
@@ -176,28 +202,64 @@ class RGBDMappingNode:
 
         # T_prev_to_cur: prev -> cur; 当前帧世界位姿 = T_w_prev @ inv(...)
         T_w_cur_vo = self.T_w_prev @ np.linalg.inv(vo.T_prev_to_cur)
+        T_delta = np.linalg.inv(self.T_w_prev) @ T_w_cur_vo
+        dt = max(frame.stamp - self.prev_frame.stamp, 1e-3)
+        linear_speed = float(np.linalg.norm(T_delta[:3, 3]) / dt)
+        angular_speed = rotation_angle_deg(T_delta[:3, :3]) / dt
+
+        if (vo.inlier_ratio < self.min_inlier_ratio or
+                linear_speed > self.max_linear_speed or
+                angular_speed > self.max_angular_speed_deg):
+            rospy.logwarn(
+                "reject VO pose: inlier_ratio=%.2f "
+                "linear_speed=%.2f m/s angular_speed=%.1f deg/s",
+                vo.inlier_ratio, linear_speed, angular_speed)
+            return
 
         model_pcd = self._get_model_pcd()
         current_points = frame_to_camera_points(
             frame, stride=self.point_stride)
-        T_w_cur_icp, fitness = self.icp.refine(
+        T_w_cur_icp, fitness, icp_rmse = self.icp.refine(
             current_points, model_pcd, T_w_cur_vo)
         # 统一转成可写且连续的数组，避免 Open3D 只读 view 传到 scipy。
         T_w_cur_icp = np.array(T_w_cur_icp, dtype=np.float64, copy=True)
 
-        rospy.loginfo("frame %d: matches=%d inliers=%d fitness=%.3f",
-                      self.frame_id, vo.num_matches, vo.num_inliers, fitness)
+        rospy.loginfo(
+            "frame %d: matches=%d inliers=%d ratio=%.2f "
+            "fitness=%.3f rmse=%.4f blur=%.1f/%.1f depth=%.2f/%.2f",
+            self.frame_id, vo.num_matches, vo.num_inliers,
+            vo.inlier_ratio, fitness, icp_rmse,
+            vo.blur_prev, vo.blur_cur,
+            vo.depth_ratio_prev, vo.depth_ratio_cur)
 
-        self.tsdf.integrate(frame.rgb, frame.depth, frame.K, T_w_cur_icp)
+        if self.max_icp_rmse > 0.0 and icp_rmse > self.max_icp_rmse:
+            rospy.logwarn("reject ICP pose: rmse=%.4f > %.4f",
+                          icp_rmse, self.max_icp_rmse)
+            return
+
+        should_integrate = self.last_integrated_T is None
+        if not should_integrate:
+            T_rel = np.linalg.inv(self.last_integrated_T) @ T_w_cur_icp
+            trans = float(np.linalg.norm(T_rel[:3, 3]))
+            rot = rotation_angle_deg(T_rel[:3, :3])
+            should_integrate = (trans >= self.integrate_trans or
+                                rot >= self.integrate_rot_deg)
+
         self.prev_frame = frame
         self.T_w_prev = T_w_cur_icp
         self.trajectory.append((frame.stamp, T_w_cur_icp.copy()))
         self._publish_odom(T_w_cur_icp, frame.stamp)
 
-        # 模型每 N 帧刷新一次；否则缓存旧模型，避免每帧 extract_point_cloud。
-        self.frames_since_model += 1
-        if self.frames_since_model >= self.model_refresh_n:
-            self.model_dirty = True
+        if should_integrate:
+            self.tsdf.integrate(frame.rgb, frame.depth, frame.K,
+                                T_w_cur_icp)
+            self.last_integrated_T = T_w_cur_icp.copy()
+            self.frames_since_model += 1
+            if self.frames_since_model >= self.model_refresh_n:
+                self.model_dirty = True
+            rospy.loginfo("TSDF keyframe integrated")
+        else:
+            rospy.loginfo("skip TSDF: motion below keyframe threshold")
 
         keyframe_cfg = self.cfg.get("keyframe", {})
         if self.frame_id % int(keyframe_cfg.get("every_n", 10)) == 0:
