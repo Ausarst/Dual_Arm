@@ -288,3 +288,103 @@ color_gain:=0
 ```text
 color gain value is out of range [16,248]
 ```
+
+## 自动调参 CLI
+
+`auto_tune.py` 在相机已经启动后工作：
+
+```text
+设置参数
+→ 等待稳定
+→ 订阅图像
+→ 计算 mean / clip / band
+→ 下一档
+→ 选最佳
+```
+
+它不启动相机，相机需要先用 `roslaunch` 启动。
+
+### IR 增益扫描
+
+先固定 IR 曝光：
+
+```bash
+roslaunch orbbec_camera gemini_330_series.launch \
+  enable_color:=false \
+  enable_depth:=false \
+  enable_left_ir:=true \
+  enable_right_ir:=true \
+  enable_ir_auto_exposure:=false \
+  ir_exposure:=10000 \
+  enable_frame_sync:=true \
+  laser_energy_level:=1
+```
+
+再跑：
+
+```bash
+python3 ros_mapping/tool/auto_tune.py \
+  --stream ir \
+  --param gain \
+  --fixed-exposure 10000 \
+  --values 16,24,32,48,64,96,128 \
+  --frames 12 \
+  --settle 0.8 \
+  --out ros_mapping_out/tune_ir.json
+```
+
+`--stream ir` 会同时设置 `left_ir` 和 `right_ir` 的 gain。  
+如果只有一边服务存在，用：
+
+```bash
+--stream left_ir
+```
+
+### 彩色增益扫描
+
+```bash
+python3 ros_mapping/tool/auto_tune.py \
+  --stream color \
+  --param gain \
+  --fixed-exposure 100 \
+  --values 16,24,32,48,64,96,128 \
+  --out ros_mapping_out/tune_color.json
+```
+
+`--fixed-exposure 100` 是 10 ms。
+
+### 输出
+
+```text
+value=  16 mean= 80.00 p95= 80.0 clip=0.0000 dark=0.0000 band=0.000
+value=  24 mean=120.00 p95=120.0 clip=0.0000 dark=0.0000 band=0.000
+...
+best: {...}
+status: PASS / NO_PASS
+```
+
+判断：
+
+- `clip <= 0.02`；
+- `mean` 在目标区间；
+- `band` 不超过阈值；
+- 全部满足才是 `PASS`。
+
+如果最低 gain 仍然是 `NO_PASS`：
+
+```text
+说明不是 gain 能解决的
+优先降 laser_energy_level、环境光，或加 ND
+不要再把曝光降到 5 ms
+```
+
+### 注意
+
+`laser_energy_level` 是 launch 参数，不是运行时服务。  
+`auto_tune.py` 不能在线改它，需要重新 `roslaunch` 对比。
+
+如果服务名不对：
+
+```bash
+rosservice list | grep -E 'set_(left_ir|right_ir|color)_(gain|exposure)'
+```
