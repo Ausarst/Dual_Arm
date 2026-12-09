@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""用 TUM 格式轨迹 + rosbag 深度/RGB 做 TSDF 融合。
+
+轨迹格式：
+    timestamp tx ty tz qx qy qz qw
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import os
+import sys
+
+import cv2
+import numpy as np
+import rosbag
+from cv_bridge import CvBridge
+from scipy.spatial.transform import Rotation as R
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from tsdf_map import TSDFConfig, TSDFMap  # noqa: E402
+
+
+def load_traj(path):
+    data = np.loadtxt(path, comments="#")
+    if data.ndim == 1:
+        data = data[None, :]
+    assert data.shape[1] >= 8, "TUM 轨迹需要 8 列"
+    data = data[np.argsort(data[:, 0])]
+    T = []
+    for row in data:
+        q = row[4:8]
+        Tk = np.eye(4)
+        Tk[:3, :3] = R.from_quat(q).as_matrix()
+        Tk[:3, 3] = row[1:4]
+        T.append(Tk)
+    return data[:, 0], T
+
+
+def depth_to_m(msg, bridge):
+    d = bridge.imgmsg_to_cv2(msg, "passthrough")
+    if msg.encoding == "16UC1":
+        return d.astype(np.float32) * 0.001
+    return d.astype(np.float32)
+
+
+def image_to_rgb(msg, bridge):
+    img = bridge.imgmsg_to_cv2(msg, "passthrough")
+    if msg.encoding == "mono8":
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+    if msg.encoding == "bgr8":
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    if img.ndim == 2:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+    return img
+
+
+def nearest_idx(stamps, t):
+    j = bisect.bisect_left(stamps, t)
+    cands = [k for k in (j - 1, j) if 0 <= k < len(stamps)]
+    if not cands:
+        return None
+    return min(cands, key=lambda k: abs(stamps[k] - t))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--bag", required=True)
+    p.add_argument("--trajectory", required=True,
+                   help="ORB-SLAM3 CameraTrajectory.txt，TUM 格式")
+    p.add_argument("--depth-topic", default="/camera/depth/image_raw")
+    p.add_argument("--info-topic", default="/camera/depth/camera_info")
+    p.add_argument("--color-topic", default="",
+                   help="可选 RGB 或 IR 话题；为空时只用深度")
+    p.add_argument("--out", default="tsdf_out")
+    p.add_argument("--max-dt", type=float, default=0.05)
+    p.add_argument("--stride", type=int, default=1)
+    args = p.parse_args()
+
+    stamps, poses = load_traj(args.trajectory)
+    print("trajectory poses:", len(poses), "range", stamps[0], stamps[-1])
+
+    bridge = CvBridge()
+    K = None
+    depth_msgs = []
+    color_msgs = []
+    topics = [args.depth_topic, args.info_topic]
+    if args.color_topic:
+        topics.append(args.color_topic)
+    with rosbag.Bag(args.bag, "r") as bag:
+        for topic, msg, _ in bag.read_messages(topics=topics):
+            if topic == args.info_topic and K is None:
+                K = np.array(msg.K, float).reshape(3, 3)
+            elif topic == args.depth_topic:
+                depth_msgs.append(msg)
+            elif topic == args.color_topic:
+                color_msgs.append(msg)
+
+    if K is None:
+        raise SystemExit("没有找到 camera_info")
+    depth_msgs.sort(key=lambda m: m.header.stamp.to_sec())
+    color_stamps = [m.header.stamp.to_sec() for m in color_msgs]
+    tsdf = TSDFMap(TSDFConfig())
+    used = 0
+    for i in range(0, len(depth_msgs), max(args.stride, 1)):
+        dm = depth_msgs[i]
+        t = dm.header.stamp.to_sec()
+        k = nearest_idx(stamps, t)
+        if k is None or abs(stamps[k] - t) > args.max_dt:
+            continue
+        if not color_msgs:
+            continue
+        ci = nearest_idx(color_stamps, t)
+        if ci is None or abs(color_stamps[ci] - t) > args.max_dt:
+            continue
+        rgb = image_to_rgb(color_msgs[ci], bridge)
+        dep = depth_to_m(dm, bridge)
+        tsdf.integrate(rgb, dep, K, poses[k])
+        used += 1
+
+    if used == 0:
+        raise SystemExit("没有匹配到任何深度-轨迹帧")
+    os.makedirs(args.out, exist_ok=True)
+    tsdf.save(os.path.join(args.out, "map.ply"),
+              os.path.join(args.out, "map.obj"))
+    print("fused frames:", used)
+    print("saved:", os.path.join(args.out, "map.ply"))
+
+
+if __name__ == "__main__":
+    main()

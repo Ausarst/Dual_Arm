@@ -388,3 +388,41 @@ status: PASS / NO_PASS
 ```bash
 rosservice list | grep -E 'set_(left_ir|right_ir|color)_(gain|exposure)'
 ```
+
+## 8. 用 ORB-SLAM3 轨迹做 TSDF
+
+前提：
+
+```text
+ORB-SLAM3 输出 CameraTrajectory.txt
+rosbag 里有 depth/camera_info
+有 RGB 或 IR 作为 TSDF 颜色
+```
+
+不要用 `KeyFrameTrajectory.txt` 做稠密融合；它只有关键帧，而且坐标含义可能和相机轨迹不同。
+
+命令：
+
+```bash
+python3 ros_mapping/tool/fuse_tum_tsdf.py \
+  --bag ~/bags/gemini336_vio_50cm.bag \
+  --trajectory CameraTrajectory.txt \
+  --depth-topic /camera/depth/image_raw \
+  --info-topic /camera/depth/camera_info \
+  --color-topic /camera/left_ir/image_raw \
+  --out ros_mapping_out/orb_tsdf
+```
+
+输出：
+
+```text
+ros_mapping_out/orb_tsdf/map.ply
+ros_mapping_out/orb_tsdf/map.obj
+```
+
+注意：
+
+- 轨迹和深度必须来自同一段数据、同一时间基准；
+- `CameraTrajectory` 的坐标系要确认是左相机还是 body；
+- 当前 bag 没有 color，只能用 IR 灰度；
+- 轨迹只有 2.8 秒时，只能算局部 TSDF，不能当完整物体。
