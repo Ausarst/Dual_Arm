@@ -155,3 +155,69 @@ python3 -m ros_mapping.vio.run_bag \
 6. Kalibr
 7. VIO + TSDF
 ```
+
+## 频闪/横纹检测
+
+先录一段默认参数下的图像，不要开 RViz 作为唯一判断依据：
+
+```bash
+rosbag record -O ~/bags/flicker_default.bag \
+  /camera/color/image_raw \
+  /camera/depth/image_raw
+```
+
+对着**纯白墙或均匀墙面**，不要对着有纹理的物体。
+
+分析：
+
+```bash
+python3 ros_mapping/tool/check_flicker.py \
+  --bag ~/bags/flicker_default.bag \
+  --topic /camera/color/image_raw \
+  --save-dir /tmp/flicker_color
+```
+
+看：
+
+- `band score`：横向行亮度不均匀度；
+- `temporal brightness std`：帧间亮度波动；
+- `temporal peak`：帧间亮度变化的频率。
+
+IR 单独录：
+
+```bash
+rosbag record -O ~/bags/flicker_ir.bag \
+  /camera/left_ir/image_raw \
+  /camera/right_ir/image_raw
+```
+
+```bash
+python3 ros_mapping/tool/check_flicker.py \
+  --bag ~/bags/flicker_ir.bag \
+  --topic /camera/left_ir/image_raw \
+  --save-dir /tmp/flicker_ir
+```
+
+注意：`band score` 只对均匀墙面有意义；对着复杂物体时会因为场景本身的行亮度变化而偏大。
+
+## 默认参数基线
+
+先完全默认：
+
+```bash
+roslaunch orbbec_camera gemini_330_series.launch
+```
+
+再只改一个变量：
+
+```text
+A：默认
+B：关激光
+C：只开 color
+D：只开 IR
+E：换自然光
+F：固定曝光
+G：anti-flicker 50/60
+```
+
+不要一次改多个参数。
