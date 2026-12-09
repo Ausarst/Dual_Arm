@@ -426,3 +426,22 @@ ros_mapping_out/orb_tsdf/map.obj
 - `CameraTrajectory` 的坐标系要确认是左相机还是 body；
 - 当前 bag 没有 color，只能用 IR 灰度；
 - 轨迹只有 2.8 秒时，只能算局部 TSDF，不能当完整物体。
+
+## 9. 检查轨迹和 bag 是否对得上
+
+```bash
+python3 ros_mapping/tool/check_trajectory_bag.py \
+  --bag ~/bags/gemini336_orb_run.bag \
+  --trajectory CameraTrajectory.txt \
+  --topic /camera/left_ir/image_raw
+```
+
+看：
+
+- bag 图像 header 时间范围；
+- 轨迹时间范围；
+- 重叠时间；
+- 最近轨迹时间差；
+- 10 ms / 33 ms 内有多少帧。
+
+如果没有重叠，说明轨迹和 bag 不是同一次采集，不能做 TSDF。
