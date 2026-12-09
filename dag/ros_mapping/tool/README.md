@@ -255,3 +255,36 @@ color_exposure = 167   # 16.7 ms
 ir_exposure = 8333
 ir_exposure = 16666
 ```
+
+## 彩色亮度/过曝检查
+
+```bash
+python3 ros_mapping/tool/check_exposure.py \
+  --bag ~/bags/flicker_color.bag \
+  --topic /camera/color/image_raw
+```
+
+看：
+
+- `mean gray`：80～150 通常比较合适；
+- `p95 gray`：接近 255 说明大量高光；
+- `clipped >=250 ratio`：超过 0.02 基本可以判过曝。
+
+Gemini 335 的 `color_gain` 范围是 `[16, 248]`：
+
+```text
+16  = 最小增益
+248 = 最大增益
+```
+
+所以不要写：
+
+```text
+color_gain:=0
+```
+
+会报：
+
+```text
+color gain value is out of range [16,248]
+```
