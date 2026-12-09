@@ -221,3 +221,37 @@ G：anti-flicker 50/60
 ```
 
 不要一次改多个参数。
+
+## Orbbec 曝光单位
+
+Gemini 335/336 的曝光单位不是统一的：
+
+```text
+color_exposure       单位 100us
+color_ae_max_exposure 单位 100us
+ir_exposure          单位 1us
+depth_exposure       单位 1us
+```
+
+所以在 50 Hz 环境下：
+
+```text
+color_exposure = 100   # 10 ms
+color_exposure = 200   # 20 ms
+ir_exposure = 10000    # 10 ms
+```
+
+不要写：
+
+```text
+color_exposure = 20    # 实际只有 2 ms，会变暗且容易频闪
+```
+
+60 Hz 环境：
+
+```text
+color_exposure = 83    # 8.3 ms
+color_exposure = 167   # 16.7 ms
+ir_exposure = 8333
+ir_exposure = 16666
+```
