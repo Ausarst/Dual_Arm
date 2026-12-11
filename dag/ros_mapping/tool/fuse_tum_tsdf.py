@@ -22,6 +22,17 @@ sys.path.insert(0, os.path.dirname(HERE))
 from tsdf_map import TSDFConfig, TSDFMap  # noqa: E402
 
 
+def load_tbc(path):
+    fs = cv2.FileStorage(path, cv2.FILE_STORAGE_READ)
+    if not fs.isOpened():
+        raise SystemExit("无法打开配置: " + path)
+    m = fs.getNode("IMU.T_b_c1").mat()
+    fs.release()
+    if m is None or m.shape != (4, 4):
+        raise SystemExit("配置里没有 4x4 的 IMU.T_b_c1")
+    return np.asarray(m, float)
+
+
 def load_traj(path):
     data = np.loadtxt(path, comments="#")
     if data.ndim == 1:
@@ -76,7 +87,18 @@ def main():
     p.add_argument("--out", default="tsdf_out")
     p.add_argument("--max-dt", type=float, default=0.05)
     p.add_argument("--stride", type=int, default=1)
+    p.add_argument("--pose-frame", choices=["camera", "body"], default="camera",
+                   help="CameraTrajectory 对 IMU 传感器通常是 body；TSDF 需要 camera")
+    p.add_argument("--config", default="",
+                   help="--pose-frame body 时，从中读取 IMU.T_b_c1")
     args = p.parse_args()
+
+    Tbc = None
+    if args.pose_frame == "body":
+        if not args.config:
+            raise SystemExit("--pose-frame body 需要 --config")
+        Tbc = load_tbc(args.config)
+        print("T_b_c1:\n", np.round(Tbc, 6))
 
     stamps, poses = load_traj(args.trajectory)
     print("trajectory poses:", len(poses), "range", stamps[0], stamps[-1])
@@ -116,7 +138,8 @@ def main():
             continue
         rgb = image_to_rgb(color_msgs[ci], bridge)
         dep = depth_to_m(dm, bridge)
-        tsdf.integrate(rgb, dep, K, poses[k])
+        T_w_c = poses[k] @ Tbc if Tbc is not None else poses[k]
+        tsdf.integrate(rgb, dep, K, T_w_c)
         used += 1
 
     if used == 0:

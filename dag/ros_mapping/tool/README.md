@@ -420,6 +420,21 @@ ros_mapping_out/orb_tsdf/map.ply
 ros_mapping_out/orb_tsdf/map.obj
 ```
 
+ORB-SLAM3 的 `CameraTrajectory.txt` 在 IMU 模式下保存的是 body/IMU 位姿，
+不是相机位姿。做 TSDF 时要转成相机位姿：
+
+```bash
+python3 ros_mapping/tool/fuse_tum_tsdf.py \
+  --bag ~/bags/gemini336_orb_live.bag \
+  --trajectory ~/orb_tests/B/CameraTrajectory.txt \
+  --pose-frame body \
+  --config ros_mapping/orb_slam3/gemini336_stereo_inertial_noise.yaml \
+  --depth-topic /camera/depth/image_raw \
+  --info-topic /camera/depth/camera_info \
+  --color-topic /camera/left_ir/image_raw \
+  --out ~/orb_tests/B/tsdf
+```
+
 注意：
 
 - 轨迹和深度必须来自同一段数据、同一时间基准；
