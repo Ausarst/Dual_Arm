@@ -13,6 +13,7 @@ import sys
 
 import cv2
 import numpy as np
+import open3d as o3d
 import rosbag
 from cv_bridge import CvBridge
 from scipy.spatial.transform import Rotation as R
@@ -85,6 +86,11 @@ def main():
     p.add_argument("--color-topic", default="",
                    help="可选 RGB 或 IR 话题；为空时只用深度")
     p.add_argument("--out", default="tsdf_out")
+    p.add_argument("--voxel-length", type=float, default=0.005)
+    p.add_argument("--sdf-trunc", type=float, default=0.02)
+    p.add_argument("--depth-trunc", type=float, default=3.0)
+    p.add_argument("--crop-min", type=float, nargs=3, default=None)
+    p.add_argument("--crop-max", type=float, nargs=3, default=None)
     p.add_argument("--max-dt", type=float, default=0.05)
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--no-obj", action="store_true",
@@ -125,7 +131,11 @@ def main():
         raise SystemExit("没有找到 camera_info")
     depth_msgs.sort(key=lambda m: m.header.stamp.to_sec())
     color_stamps = [m.header.stamp.to_sec() for m in color_msgs]
-    tsdf = TSDFMap(TSDFConfig())
+    tsdf = TSDFMap(TSDFConfig(
+        voxel_length=args.voxel_length,
+        sdf_trunc=args.sdf_trunc,
+        depth_trunc=args.depth_trunc,
+    ))
     used = 0
     for i in range(0, len(depth_msgs), max(args.stride, 1)):
         dm = depth_msgs[i]
@@ -149,10 +159,21 @@ def main():
     if used == 0:
         raise SystemExit("没有匹配到任何深度-轨迹帧")
     os.makedirs(args.out, exist_ok=True)
-    obj_path = "" if args.no_obj else os.path.join(args.out, "map.obj")
-    tsdf.save(os.path.join(args.out, "map.ply"), obj_path)
+    pcd = tsdf.extract_point_cloud()
+    if args.crop_min is not None and args.crop_max is not None:
+        aabb = o3d.geometry.AxisAlignedBoundingBox(
+            np.asarray(args.crop_min, float),
+            np.asarray(args.crop_max, float))
+        pcd = pcd.crop(aabb)
+        print("cropped points:", len(pcd.points))
+    ply_path = os.path.join(args.out, "map.ply")
+    o3d.io.write_point_cloud(ply_path, pcd)
+    if not args.no_obj:
+        mesh = tsdf.extract_mesh()
+        mesh.compute_vertex_normals()
+        o3d.io.write_triangle_mesh(os.path.join(args.out, "map.obj"), mesh)
     print("fused frames:", used)
-    print("saved:", os.path.join(args.out, "map.ply"))
+    print("saved:", ply_path)
 
 
 if __name__ == "__main__":
