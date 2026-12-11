@@ -100,12 +100,11 @@ rosrun ORB_SLAM3 Stereo_Inertial \
 source /opt/ros/noetic/setup.bash
 rosparam set use_sim_time true
 
-rosbag play --pause --clock \
-  /home/smart/bags/gemini336_orb_live.bag \
-  /camera/left_ir/image_raw:=/camera/left/image_raw \
-  /camera/right_ir/image_raw:=/camera/right/image_raw \
-  /camera/gyro_accel/sample:=/imu
+rosbag play --pause --clock /home/smart/bags/gemini336_orb_live.bag
 ```
+
+ORB 节点已经通过 rosrun 参数把 `/camera/left` 等 remap 到 Orbbec 话题，
+所以 bag 回放时不要再 remap，否则会变成双重映射。
 
 等 ORB 词袋加载完，再按空格播放。  
 播放结束后 Ctrl-C ORB-SLAM3，保存轨迹。
