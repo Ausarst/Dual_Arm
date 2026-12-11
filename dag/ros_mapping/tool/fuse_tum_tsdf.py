@@ -87,6 +87,8 @@ def main():
     p.add_argument("--out", default="tsdf_out")
     p.add_argument("--max-dt", type=float, default=0.05)
     p.add_argument("--stride", type=int, default=1)
+    p.add_argument("--no-obj", action="store_true",
+                   help="只保存 map.ply，不提取 mesh/OBJ")
     p.add_argument("--pose-frame", choices=["camera", "body"], default="camera",
                    help="CameraTrajectory 对 IMU 传感器通常是 body；TSDF 需要 camera")
     p.add_argument("--config", default="",
@@ -147,8 +149,8 @@ def main():
     if used == 0:
         raise SystemExit("没有匹配到任何深度-轨迹帧")
     os.makedirs(args.out, exist_ok=True)
-    tsdf.save(os.path.join(args.out, "map.ply"),
-              os.path.join(args.out, "map.obj"))
+    obj_path = "" if args.no_obj else os.path.join(args.out, "map.obj")
+    tsdf.save(os.path.join(args.out, "map.ply"), obj_path)
     print("fused frames:", used)
     print("saved:", os.path.join(args.out, "map.ply"))
 
