@@ -141,6 +141,8 @@ def main():
         T_w_c = poses[k] @ Tbc if Tbc is not None else poses[k]
         tsdf.integrate(rgb, dep, K, T_w_c)
         used += 1
+        if used % 50 == 0:
+            print("fused %d frames..." % used, flush=True)
 
     if used == 0:
         raise SystemExit("没有匹配到任何深度-轨迹帧")
