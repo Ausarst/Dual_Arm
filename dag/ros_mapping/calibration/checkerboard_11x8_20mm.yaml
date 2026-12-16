@@ -1,0 +1,5 @@
+target_type: 'checkerboard'
+targetCols: 11
+targetRows: 8
+rowSpacingMeters: 0.020
+colSpacingMeters: 0.020
